@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-use steam_core::authenticator::StoredAuthenticator;
 use steam_core::model::SteamAccount;
+use steam_kit::authenticator::StoredAuthenticator;
 
 pub const SAVED_GUARD_FOLDER_ID: &str = "system:steam-guard";
 pub const SAVED_GUARD_FOLDER_NAME: &str = "Saved Steam Guard";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedAccountProfile {
     pub account_name: String,
     pub persona_name: String,
@@ -34,10 +33,6 @@ impl SavedAccountProfile {
             avatar_path: self.avatar_path.clone(),
             timestamp: self.timestamp,
             most_recent: false,
-            remember_password: false,
-            allow_auto_login: false,
-            wants_offline_mode: false,
-            skip_offline_mode_warning: false,
         }
     }
 }

@@ -4,15 +4,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-type FileStamp = (SystemTime, u64);
+// ! The size too, because Windows can give two quick writes the same time.
+pub type FileStamp = (SystemTime, u64);
 type AvatarCache = HashMap<PathBuf, (FileStamp, String)>;
 
-// ! The size joins the modification time because Windows can reuse the same timestamp across two quick writes.
 static AVATAR_CACHE: Mutex<Option<AvatarCache>> = Mutex::new(None);
 
-pub fn data_url(path: &Path) -> Option<String> {
+const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
+
+pub fn stamp(path: &Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    let stamp = (metadata.modified().ok()?, metadata.len());
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+pub fn data_url(path: &Path) -> Option<String> {
+    let stamp = stamp(path).filter(|(_, bytes)| *bytes <= MAX_AVATAR_BYTES)?;
     let mut guard = AVATAR_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner());

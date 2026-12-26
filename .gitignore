@@ -6,7 +6,7 @@
 /src-tauri/gen/
 
 node_modules/
-/ui/src/lib/paraglide/
+/ui/src/paraglide/
 /project.inlang/cache/
 /project.inlang/*.db*
 
@@ -17,11 +17,8 @@ __pycache__/
 .idea/
 .vscode/
 
-/account/
 /temp/
 /tests/
-/old-version/
-/scripts/
 
 .env
 .env.*
@@ -35,3 +32,6 @@ __pycache__/
 
 /project.inlang/*
 !/project.inlang/settings.json
+
+# ! Cargo's override for a local copy of steam-kit: a release builds on the published one.
+/.cargo/config.toml

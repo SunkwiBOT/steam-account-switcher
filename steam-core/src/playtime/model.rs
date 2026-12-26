@@ -1,13 +1,15 @@
-use serde::{Deserialize, Serialize};
+use super::{LOG_DELAY, MAX_POLL_GAP};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use time::Date;
 
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[ts(repr(enum = name))]
 pub enum TrackingMode {
-    // ! The game was already running when tracking started: no launch event seen, `started_at` is an estimate.
+    // ! Already running when tracking started: `started_at` is an estimate.
     #[default]
     Partial,
     Full,
@@ -30,8 +32,9 @@ impl TrackingMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[ts(repr(enum = name))]
 pub enum EndReason {
     ReplacedByNewLaunch,
     RootProcessExitLog,
@@ -39,7 +42,6 @@ pub enum EndReason {
     ProcessExit,
     TrackingDisabled,
     SteamRunningList,
-    // ! A finished session loaded with no reason recorded.
     Unknown,
 }
 
@@ -70,14 +72,15 @@ impl EndReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[ts(repr(enum = name))]
 pub enum PlaytimeStatus {
     Running,
     Finished,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameState {
     pub name: String,
     pub total_seconds: f64,
@@ -85,7 +88,7 @@ pub struct GameState {
     pub last_played_at: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccountState {
     pub account_name: String,
     pub persona_name: String,
@@ -93,7 +96,7 @@ pub struct AccountState {
     pub games: BTreeMap<String, GameState>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionRecord {
     pub session_id: String,
     pub account_id: String,
@@ -113,11 +116,41 @@ pub struct SessionRecord {
     pub tracking_mode: TrackingMode,
     pub end_reason: Option<EndReason>,
     pub exit_code: Option<i32>,
-    pub launch_command: String,
 }
 
-// ! Where the log reader stopped. `known` is false until a log has been seen.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+impl SessionRecord {
+    // ! `duration_seconds` stops at `last_seen_at`, so a jump of the clock
+    // between two polls counts for `MAX_POLL_GAP` at most. An exit is
+    // logged slightly before the poll that reads it, hence the lower bound.
+    pub(super) fn played_until(&self, now: f64) -> f64 {
+        let (played, last_seen_at) = self.played_when_last_seen();
+        (played + (now - last_seen_at).clamp(-LOG_DELAY, MAX_POLL_GAP)).max(0.0)
+    }
+
+    pub(super) fn seen_running(&mut self, now: f64) {
+        let (played, last_seen_at) = self.played_when_last_seen();
+        self.duration_seconds = Some(played + (now - last_seen_at).clamp(0.0, MAX_POLL_GAP));
+        self.last_seen_at = Some(now);
+    }
+
+    // ! For the time the application was closed: the game
+    // ran before and after, so all of it was played.
+    pub(super) fn ran_until(&mut self, now: f64) {
+        let (played, last_seen_at) = self.played_when_last_seen();
+        self.duration_seconds = Some(played + (now - last_seen_at).max(0.0));
+        self.last_seen_at = Some(now);
+    }
+
+    fn played_when_last_seen(&self) -> (f64, f64) {
+        let last_seen_at = self.last_seen_at.unwrap_or(self.started_at);
+        let played = self
+            .duration_seconds
+            .unwrap_or_else(|| (last_seen_at - self.started_at).max(0.0));
+        (played, last_seen_at)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LogCursor {
     pub known: bool,
     pub device: u64,
@@ -127,7 +160,7 @@ pub struct LogCursor {
     pub head: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PlaytimeState {
     pub tracking_started_at: f64,
     pub history_started_at: f64,
@@ -207,18 +240,6 @@ pub struct SessionPlaytime {
     pub process_create_time: Option<f64>,
 }
 
-impl SessionPlaytime {
-    pub fn display_name(&self) -> &str {
-        if !self.persona_name.is_empty() {
-            &self.persona_name
-        } else if !self.account_name.is_empty() {
-            &self.account_name
-        } else {
-            &self.account_id
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct DailyPlaytime {
     pub day: Date,
@@ -228,11 +249,8 @@ pub struct DailyPlaytime {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaytimeStatistics {
-    pub total_seconds: f64,
-    pub detailed_seconds: f64,
     pub session_count: usize,
     pub average_session_seconds: f64,
     pub longest_session_seconds: f64,
-    pub first_session_at: Option<f64>,
     pub history_started_at: f64,
 }

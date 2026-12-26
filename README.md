@@ -1,238 +1,158 @@
-# Steam Account Switcher
-
-![All accounts and folders](screenshots/accounts.png)
-
-Unlimited Steam accounts, switched in one click.
-
-The application lists the accounts your Steam client already remembers, switches
-the account Steam logs into on its next start (restarting the client for you),
-and keeps a local playtime history per account, game, day and session.
-
-- [**Rank badges**](#account-details) for Marvel Rivals, Overwatch, Counter-Strike 2
-  and Counter-Strike 2 Premier.
-- [**Account list**](#your-accounts) ordered by last login, with folders to group
-  accounts.
-- [**Steam Guard**](#steam-guard) authenticators, to secure your accounts or to
-  import one you already use from its `.maFile` backup.
-- [**Playtime history**](#playtime) kept on this computer, per account, game, day
-  and session.
-- [**29 languages**](#settings), the ones Steam speaks: the system language or
-  a saved one in Settings → Preferences.
-- [**Linux and Windows**](#download): AppImage, RPM, deb, portable `.exe` or installer,
-  tray icon, start with the system, and updates from the app itself.
-
-Switching accounts is still a regular Steam sign-in: the switcher never reads or
-stores your password.
-
-## Related project
-
-[Steam Guard Desktop](https://github.com/SunkwiBOT/steam-guard-desktop) is a
-separate application dedicated to Steam Guard only: an authenticator for Linux,
-Windows and macOS with the same encrypted vault and the same `.steamguard`
-backups. The two applications are not linked, but a backup exported from one
-imports into the other.
-
-## Your accounts
-
-The list is ordered by last login. Hover an account to show its **eye** button in
-the top-right corner, which opens its details. Double-click an account to switch to
-it, and right-click it for a menu of actions.
-
-Accounts removed from Steam but still holding an authenticator stay in the app, in
-a folder that cannot be edited, where their Steam Guard codes remain viewable.
-
-Folders appear in the same list, with their own colour and icon. Open one to see
-its accounts, or right-click it to edit or delete it. Deleting a folder keeps its
-accounts and returns them to the main list. Each account can also have its own
-colour.
-
-![A folder](screenshots/folder.png)
-
-The search field follows the page you are on. On **All accounts** it looks in
-every account, including the ones filed in a folder, and each result shows the
-folder it comes from:
-
-![Search across folders](screenshots/search.png)
-
-## Account details
-
-The details of an account open from its eye button. They show the sign-in name
-with reveal and copy, the last login, local playtime, rank, folder, colour, notes,
-and the actions for switching, viewing playtime and removing the account.
-
-![Account details](screenshots/account.png)
-
-**Steam IDs** opens the full identifier list — SteamID 64, account ID, Steam2 and
-Steam3, the profile and invite links, and the FiveM/HEX form.
-
-![Steam IDs](screenshots/account-ids.png)
-
-## Notes
-
-Each account has its own notes at the bottom of its details: roles, goals,
-reminders, anything worth keeping next to the account. The toolbar adds bold,
-italic, underline, strikethrough, bullet lists and ten text colours, and clears
-the formatting of a selection. Pasted text keeps the formatting the notes support.
-
-Notes save on their own a moment after you stop typing, and when you leave the
-editor or close the details. A note that cannot be saved stays in the editor
-and comes back the next time the account is opened during the session. Notes
-are kept with the other preferences on this PC, and removing a saved account
-removes its notes too.
-
-![Account notes](screenshots/account-notes.png)
-
-## Playtime
-
-Playtime is recorded locally while the app runs, including in the notification
-area. Reports exist per account: games, daily chart, session history, totals and
-averages.
-
-![Playtime report](screenshots/report.png)
-
-Tracking can be turned off, which keeps the recorded history and hides playtime
-throughout the interface. The data stays on this computer. Deleting it requires a
-confirmation and never touches Steam sign-ins or the vault.
-
-## Steam Guard
-
-An account does not have to use an authenticator. Without one, its Steam Guard
-panel offers to import an existing `.maFile` backup or to link a new
-authenticator (password or QR login, then the SMS or e-mail code). With one, the
-panel generates the rotating 5-character code locally with a countdown, lists
-pending trade and market confirmations, and offers the security actions:
-transfer, remove, revoke, reveal or copy the revocation code.
-
-Accounts with an authenticator set up in the app stay accessible even when the
-account no longer exists in the Steam client. They are moved into a folder managed
-by the app, so you can still view their Steam Guard codes.
-
-![Steam Guard](screenshots/steam-guard.png)
-
-The rotating codes are generated on this machine. The app pauses and blurs its
-code when it loses focus, then refreshes on return.
-
-- **Vault**: every secret lives in one local vault. It works without a password
-  by default; adding one encrypts the vault with Argon2id and AES-256-GCM. Each
-  action on secrets asks for the password only while the vault is locked.
-  Settings, folders, ranks, the vault and playtime history are all stored in a
-  single SQLite database in the application's configuration folder.
-- **Portable backups**: export one authenticator or all of them to a single
-  `.steamguard` file, protected by an independent backup password (or explicitly
-  unprotected), and import it on Linux or Windows. Import adds new
-  authenticators and keeps existing ones.
-- **Quick copy**: accounts with an authenticator have a shield action on hover
-  that copies a code, even while the vault is locked.
-
-Steam Guard is a security boundary. Keep a backup of the vault **and** write down
-each revocation code: losing both means the authenticator can only be removed by
-Steam Support. Linking, transferring or revoking an authenticator also triggers
-Steam trade and market holds, from 2 to 15 days depending on Steam's rules.
-
-## Settings
-
-**Preferences** holds the language, the search fields, startup and closing, and
-privacy. The search fields choose what the search bar compares: the display name,
-the Steam identifier (sign-in name and Steam ID), or both. Hiding sign-in names or
-Steam IDs applies everywhere, including reports.
-
-![Preferences](screenshots/settings-preferences.png)
-
-**Folders** lists every folder with its icon, its account count and its edit and
-delete actions. Editing changes the name, the colour and the icon.
-
-![Folders](screenshots/settings-folders.png)
-
-**Installations** finds the Steam installations on this computer: switch between
-them from the header, hide the ones you do not use, or add a folder by hand (it
-must contain `config/loginusers.vdf`).
-
-![Installations](screenshots/settings-installations.png)
-
-**Playtime** turns tracking on or off, copies the local data paths, and deletes
-the recorded playtime of every known installation after a confirmation. These
-actions only concern the app's own data: they never change your Steam sign-ins or
-your accounts in Steam.
-
-![Playtime settings](screenshots/settings-playtime.png)
-
-**Steam Guard** holds the vault, where all authenticator secrets are stored.
-Protect it with a password to encrypt them.
-
-![Steam Guard settings](screenshots/settings-vault.png)
-
-**Logs** shows the current or previous log, its path, a refresh action and a
-button to open the folder. Actions record their start, result, duration and a
-fixed error category. Command arguments, account names, passwords, codes, tokens
-and request URLs are never recorded.
-
-![Logs](screenshots/settings-logs.png)
-
-**Updates** shows the installed version, the last check, a manual check and the
-automatic check frequency. Downloads and restarts always require your action.
-
-![Updates](screenshots/settings-updates.png)
-
-Closing the window either quits the app or keeps it in the notification area;
-local playtime tracking stops when the app quits, whichever you choose.
-
-## Download
-
-Builds are on the
-[releases page](https://github.com/SunkwiBOT/steam-account-switcher/releases).
-Linux gets an AppImage, an RPM and a deb; Windows gets a portable `.exe` or an
-installer.
-
-## Build
-
-```bash
-npm ci
-npm run dev:app     # application, interface hot reloaded
-npm run build:app   # release executable with the interface embedded
-```
-
-Rust and Node 22.12 or newer, plus the
-[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your system.
-
-## Translations
-
-The UI uses Paraglide with `messages/en.json` and `messages/fr.json`.
-`project.inlang/settings.json` declares the supported languages and the message
-format. Vite generates the typed modules under `ui/src/lib/paraglide/` during
-`npm run dev` or `npm run build`; generated modules and plugin caches are ignored.
-Add the same message key and inputs to both catalogues. Use complete sentences
-and plural variants rather than joining translated fragments. `t` reads the
-active language reactively; `rich` and `MessageText` keep interpolated values
-bold and render user data as plain text. Format counts before passing them to
-`rich` when the catalogue message uses a plural selector.
-
-The tray uses rust-i18n with `src-tauri/locales/en.json` and `fr.json`. Native
-commands return stable error codes defined in `steam-core/src/error_code.rs`.
-`ErrorApiMessage` and the exhaustive resolver in `ui/src/lib/errors.svelte.ts`
-map these codes to translated messages. Unknown errors show a generic message;
-raw SDK errors and sensitive payloads are never displayed or logged. Account
-names, game names and content supplied by Steam or release notes keep their
-original wording.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
-
-## Disclaimer
-
-This is an independent, unofficial tool. It is not affiliated with, endorsed by
-or sponsored by Valve Corporation, Blizzard Entertainment, Marvel, NetEase or
-any other game publisher.
-
-Steam, Counter-Strike 2, Overwatch, Marvel Rivals and their names, logos and
-rank artwork are trademarks or registered trademarks of their respective
-owners. The rank badges bundled in `ui/public/ranks/` are used only to identify
-the games they belong to, and all rights to them stay with their owners.
-
-Use it at your own risk. Account switching leaves the sign-in to Steam and never
-reads or stores your password. The optional Steam Guard authenticator stores
-authenticator secrets locally: it relies on Steam's reverse-engineered mobile
-API, which is unofficial, may change or stop working at any time, and defeats
-the purpose of a phone-based second factor if this machine is compromised.
-Without a vault password, those secrets are readable on disk by anyone who can
-access the database file. Keep your vault and revocation codes safe.
+<p align="center">
+  <img src="ui/public/app-icon.svg" width="112" height="112" alt="Steam Account Switcher logo">
+</p>
+
+<h1 align="center">Steam Account Switcher</h1>
+
+<p align="center">
+  <strong>Unlimited Steam accounts, switched in one click.</strong><br>
+  A desktop app for Linux, Windows and macOS, with folders, notes, ranks, playtime and an optional Steam Guard authenticator.
+</p>
+
+<p align="center">
+  <a href="https://github.com/SunkwiBOT/steam-account-switcher/releases/latest"><img src="https://img.shields.io/github/v/release/SunkwiBOT/steam-account-switcher?label=release&color=1a9fff" alt="Latest release"></a>
+  <a href="https://github.com/SunkwiBOT/steam-account-switcher/releases"><img src="https://img.shields.io/github/downloads/SunkwiBOT/steam-account-switcher/total?label=downloads&color=1a9fff" alt="Downloads"></a>
+  <a href="#download"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-1a9fff" alt="Platforms: Linux, Windows, macOS"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1a9fff" alt="MIT license"></a>
+  <img src="https://komarev.com/ghpvc/?username=SunkwiBOT-steam-account-switcher&label=views&color=1a9fff&style=flat" alt="Views">
+</p>
+
+<p align="center">
+  <a href="#download"><strong>Download</strong></a> •
+  <a href="docs/wiki/README.md">Documentation</a> •
+  <a href="https://github.com/SunkwiBOT/steam-guard-desktop">Steam Guard Desktop</a> •
+  <a href="https://github.com/SunkwiBOT/steam-account-switcher/issues/new">Report a bug</a>
+</p>
+
+<p align="center"><sub>
+  <strong>English</strong> ·
+  <a href="docs/readme/README.fr.md">Français</a> ·
+  <a href="docs/readme/README.de.md">Deutsch</a> ·
+  <a href="docs/readme/README.es-ES.md">Español&nbsp;(España)</a> ·
+  <a href="docs/readme/README.es-419.md">Español&nbsp;(Latinoamérica)</a> ·
+  <a href="docs/readme/README.pt-PT.md">Português&nbsp;(Portugal)</a> ·
+  <a href="docs/readme/README.pt-BR.md">Português&nbsp;(Brasil)</a> ·
+  <a href="docs/readme/README.it.md">Italiano</a> ·
+  <a href="docs/readme/README.nl.md">Nederlands</a> ·
+  <a href="docs/readme/README.pl.md">Polski</a> ·
+  <a href="docs/readme/README.ru.md">Русский</a> ·
+  <a href="docs/readme/README.uk.md">Українська</a> ·
+  <a href="docs/readme/README.cs.md">Čeština</a> ·
+  <a href="docs/readme/README.hu.md">Magyar</a> ·
+  <a href="docs/readme/README.ro.md">Română</a> ·
+  <a href="docs/readme/README.bg.md">Български</a> ·
+  <a href="docs/readme/README.el.md">Ελληνικά</a> ·
+  <a href="docs/readme/README.tr.md">Türkçe</a> ·
+  <a href="docs/readme/README.sv.md">Svenska</a> ·
+  <a href="docs/readme/README.da.md">Dansk</a> ·
+  <a href="docs/readme/README.nb.md">Norsk&nbsp;bokmål</a> ·
+  <a href="docs/readme/README.fi.md">Suomi</a> ·
+  <a href="docs/readme/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/readme/README.zh-TW.md">繁體中文</a> ·
+  <a href="docs/readme/README.ja.md">日本語</a> ·
+  <a href="docs/readme/README.ko.md">한국어</a> ·
+  <a href="docs/readme/README.th.md">ไทย</a> ·
+  <a href="docs/readme/README.vi.md">Tiếng&nbsp;Việt</a> ·
+  <a href="docs/readme/README.id.md">Bahasa&nbsp;Indonesia</a>
+</sub></p>
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/presentation.avif"><img src="docs/media/en/presentation.avif" alt="Video overview of Steam Account Switcher"></a>
+</p>
+
+## <a name="features"></a>Features
+
+<table>
+<tr><th>Feature</th><th width="346">In action</th></tr>
+<tr>
+<td><strong>Switch in one click</strong><br>Double-click an account, or right-click it: Steam restarts on that account. The tray menu lists your accounts too. No password is asked: Steam already remembers the account.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/switch.avif"><img src="docs/media/en/switch.avif" width="320" alt="Switching to an account by double-click, then from the right-click menu"></a></td>
+</tr>
+<tr>
+<td><strong>Folders and colours</strong><br>File accounts in folders with their own colour and icon, and give any account a colour of its own. Deleting a folder keeps its accounts.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/folders.avif"><img src="docs/media/en/folders.avif" width="320" alt="A new folder made from an account's right-click menu, the account moved into it, then the folder opened"></a></td>
+</tr>
+<tr>
+<td><strong>Search across folders</strong><br>By display name, sign-in name or Steam ID, folders included; each result shows its folder.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/search.avif"><img src="docs/media/en/search.avif" width="320" alt="Searching by name and by sign-in name, with the folder badge on each result"></a></td>
+</tr>
+<tr>
+<td><strong>Everything about an account</strong><br>Sign-in name, last login, playtime, rank and notes on one page, and every form of its Steam ID: SteamID 64, account ID, Steam2, Steam3, FiveM/HEX, profile and invite links.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/account-details.avif"><img src="docs/media/en/account-details.avif" width="320" alt="An account's details, its Steam IDs and its card colour"></a></td>
+</tr>
+<tr>
+<td><strong>Rank badges</strong><br>Marvel Rivals, Overwatch, Counter-Strike 2 and its Premier rating, shown on the card in the short form players use.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/ranks.avif"><img src="docs/media/en/ranks.avif" width="320" alt="An Overwatch rank and a Premier rating set, then shown on the account cards"></a></td>
+</tr>
+<tr>
+<td><strong>Notes</strong><br>Formatted notes for each account, with colours and lists, saved as you type.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/notes.avif"><img src="docs/media/en/notes.avif" width="320" alt="A sentence typed in bold at the end of an account's notes"></a></td>
+</tr>
+<tr>
+<td><strong>Playtime</strong><br>Recorded on your computer while the app runs, by account, game, day and session, with charts over 7, 30 or 90 days. It can be turned off, or deleted.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/playtime.avif"><img src="docs/media/en/playtime.avif" width="320" alt="An account's playtime report: by game, daily chart and sessions"></a></td>
+</tr>
+<tr>
+<td><strong>Steam Guard, if you want it</strong><br>Link an authenticator or import a <code>.maFile</code>: codes made on your computer, trade and market confirmations, and one <code>.steamguard</code> backup for all your accounts, with its own password if you want one.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/steam-guard.avif"><img src="docs/media/en/steam-guard.avif" width="320" alt="The Steam Guard code copied, a trade offer accepted, then the next code"></a></td>
+</tr>
+<tr>
+<td><strong>Yours to set up</strong><br>29 languages, start with the system, tray icon, hidden sign-in names and Steam IDs, several Steam installations side by side.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/settings.avif"><img src="docs/media/en/settings.avif" width="320" alt="Every section of the settings, then a manual update check"></a></td>
+</tr>
+<tr>
+<td><strong>Safe by default</strong><br>Your Steam password is never stored, and never needed to switch accounts. Once set, a vault password encrypts the Steam Guard secrets, and signed updates install only when you say so.</td>
+<td><a href="https://raw.githubusercontent.com/SunkwiBOT/steam-account-switcher/refs/heads/main/docs/media/en/security-lock.avif"><img src="docs/media/en/security-lock.avif" width="320" alt="A vault password set, the vault locked, then unlocked"></a></td>
+</tr>
+</table>
+
+## <a name="download"></a>Download
+
+| Windows | macOS | Linux |
+|---|---|---|
+| [Installer](https://github.com/SunkwiBOT/steam-account-switcher/releases/latest/download/steam-account-switcher_windows_x64-setup.exe) · [portable](https://github.com/SunkwiBOT/steam-account-switcher/releases/latest/download/steam-account-switcher_windows_x64_portable.exe)<br><sub>x64</sub> | [Disk image](https://github.com/SunkwiBOT/steam-account-switcher/releases/latest/download/steam-account-switcher_macos_universal.dmg)<br><sub>13 or later, Intel and Apple Silicon</sub> | [AppImage](https://github.com/SunkwiBOT/steam-account-switcher/releases/latest/download/steam-account-switcher_linux_x64.AppImage) · [.deb](https://github.com/SunkwiBOT/steam-account-switcher/releases/latest/download/steam-account-switcher_linux_x64.deb) · [.rpm](https://github.com/SunkwiBOT/steam-account-switcher/releases/latest/download/steam-account-switcher_linux_x64.rpm)<br><sub>x86-64</sub> |
+
+Steam Account Switcher only comes from [this project's releases](https://github.com/SunkwiBOT/steam-account-switcher/releases): [check that your download is genuine](docs/wiki/genuine-download.md).
+
+<details>
+<summary><strong>macOS</strong>: the first launch</summary>
+
+The macOS build is not notarized: the first time, open the app, then go to
+**System Settings › Privacy & Security** and click **Open Anyway**. Terminal commands, data
+folders and updates: [Install](docs/wiki/install.md).
+
+</details>
+
+<details>
+<summary><strong>Windows</strong>: the first launch</summary>
+
+The downloads are not signed for Windows, which may show **Windows protected your PC**. First
+[check that your download is genuine](docs/wiki/genuine-download.md), then click **More info** and
+**Run anyway**.
+
+</details>
+
+## Documentation
+
+| | |
+|---|---|
+| **Get started** | [Install](docs/wiki/install.md) · [Accounts](docs/wiki/accounts.md) · [Settings](docs/wiki/settings.md) |
+| **Go further** | [Playtime](docs/wiki/playtime.md) · [Steam Guard](docs/wiki/steam-guard.md) |
+| **Help** | <a name="faq"></a>[FAQ](docs/wiki/faq.md) · <a name="how-it-works"></a>[How it works](docs/wiki/how-it-works.md) · <a name="security"></a>[Security & privacy](docs/wiki/security-and-privacy.md) |
+| **Contribute** | <a name="build"></a>[Build from source](docs/wiki/build-from-source.md) · <a name="translations"></a>[Translations](docs/wiki/build-from-source.md#translations) |
+
+<a name="related-project"></a>Only need the authenticator?
+[**Steam Guard Desktop**](https://github.com/SunkwiBOT/steam-guard-desktop) does just that, and
+imports the same `.steamguard` backups.
+
+> [!WARNING]
+> Steam Guard protects your accounts: keep a backup of the vault **and** write down each
+> recovery code. Without both, only Steam Support can remove the authenticator.
+>
+> An authenticator on the computer you play on protects you less than a separate phone: malware
+> there can take both your password and your codes.
+
+> [!NOTE]
+> <a name="disclaimer"></a>This independent project is not affiliated with Valve, Blizzard Entertainment, Marvel, NetEase or
+> any other game publisher. Their names, logos and rank artwork belong to them and only identify
+> their games here.

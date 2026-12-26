@@ -1,26 +1,20 @@
-// ! Read-only views over the recorded playtime: per-account and per-game totals, session history, daily buckets and statistics.
-
 use super::PlaytimeTracker;
+use crate::local_time::{local_date, local_midnight};
 use crate::playtime::model::{
     AccountPlaytime, ActiveGame, DailyPlaytime, EndReason, GamePlaytime, MachineGamePlaytime,
     PlaytimeState, PlaytimeStatistics, SessionPlaytime, SessionRecord,
 };
-use crate::util::{local_date, local_midnight};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use time::{Date, Duration};
+use std::collections::{HashMap, HashSet};
+use time::Duration;
 
 impl PlaytimeTracker {
-    pub fn account_seconds(&self, account_id: &str, include_active: bool) -> f64 {
+    pub fn account_seconds(&self, account_id: &str) -> f64 {
         let stored = self
             .state
             .accounts
             .get(account_id)
             .map(|account| account.total_seconds)
             .unwrap_or(0.0);
-
-        if !include_active {
-            return stored;
-        }
 
         let now = (self.clock)();
         stored
@@ -29,16 +23,15 @@ impl PlaytimeTracker {
                 .active_sessions
                 .values()
                 .filter(|session| session.account_id == account_id)
-                .map(|session| (now - session.started_at).max(0.0))
+                .map(|session| session.played_until(now))
                 .sum::<f64>()
     }
 
-    // ! Derived from the per-game counters `finish_session` already maintains, so a live snapshot never scans the whole session history just to count sessions.
     pub fn session_count(&self, account_id: Option<&str>) -> usize {
         count_sessions(&self.state, account_id)
     }
 
-    pub fn global_seconds(&self, include_active: bool) -> f64 {
+    pub fn global_seconds(&self) -> f64 {
         let stored: f64 = self
             .state
             .accounts
@@ -46,17 +39,13 @@ impl PlaytimeTracker {
             .map(|account| account.total_seconds)
             .sum();
 
-        if !include_active {
-            return stored;
-        }
-
         let now = (self.clock)();
         stored
             + self
                 .state
                 .active_sessions
                 .values()
-                .map(|session| (now - session.started_at).max(0.0))
+                .map(|session| session.played_until(now))
                 .sum::<f64>()
     }
 
@@ -70,7 +59,7 @@ impl PlaytimeTracker {
                 app_id: session.app_id.clone(),
                 name: self.game_name(session),
                 account_id: session.account_id.clone(),
-                elapsed_seconds: (now - session.started_at).max(0.0),
+                elapsed_seconds: session.played_until(now),
             })
             .collect();
 
@@ -106,7 +95,7 @@ impl PlaytimeTracker {
                 continue;
             }
 
-            let live = (now - session.started_at).max(0.0);
+            let live = session.played_until(now);
             let entry = games.entry(session.app_id.clone()).or_insert(GamePlaytime {
                 app_id: session.app_id.clone(),
                 name: self.game_name(session),
@@ -147,7 +136,7 @@ impl PlaytimeTracker {
                     account_id: account_id.clone(),
                     account_name: account.account_name.clone(),
                     persona_name: account.persona_name.clone(),
-                    seconds: self.account_seconds(account_id, true),
+                    seconds: self.account_seconds(account_id),
                     game_count: games.len(),
                     active: active_accounts.contains(account_id.as_str()),
                 }
@@ -225,31 +214,34 @@ impl PlaytimeTracker {
         games
     }
 
-    pub fn session_history(
-        &self,
-        account_id: Option<&str>,
-        include_active: bool,
-    ) -> Vec<SessionPlaytime> {
+    // ! The running sessions too.
+    pub fn session_history(&self, account_id: Option<&str>) -> Vec<SessionPlaytime> {
         let now = (self.clock)();
-        let mut sessions = Vec::new();
+        // ! A game Steam has no name for is looked up in its files each time it is asked.
+        let mut looked_up: HashMap<&str, String> = HashMap::new();
 
-        for record in &self.state.sessions {
-            if let Some(session) = self.session_view(record, now, false) {
-                if account_id.is_none_or(|wanted| session.account_id == wanted) {
-                    sessions.push(session);
-                }
-            }
-        }
-
-        if include_active {
-            for record in self.state.active_sessions.values() {
-                if let Some(session) = self.session_view(record, now, true) {
-                    if account_id.is_none_or(|wanted| session.account_id == wanted) {
-                        sessions.push(session);
-                    }
-                }
-            }
-        }
+        let finished = self.state.sessions.iter().map(|record| (record, false));
+        let running = self
+            .state
+            .active_sessions
+            .values()
+            .map(|record| (record, true));
+        let mut sessions: Vec<SessionPlaytime> = finished
+            .chain(running)
+            .filter(|(record, _)| !record.account_id.is_empty() && !record.app_id.is_empty())
+            .filter(|(record, _)| account_id.is_none_or(|wanted| record.account_id == wanted))
+            .map(|(record, active)| {
+                let game_name = if record.game_name.is_empty() {
+                    looked_up
+                        .entry(&record.app_id)
+                        .or_insert_with(|| self.game_name(record))
+                        .clone()
+                } else {
+                    record.game_name.clone()
+                };
+                session_view(record, game_name, now, active)
+            })
+            .collect();
 
         sessions.sort_by(|left, right| {
             right
@@ -261,151 +253,122 @@ impl PlaytimeTracker {
         sessions
     }
 
-    // ! Daily totals for the last `days` days, split at local midnight.
-    pub fn daily_playtime(&self, days: i64, account_id: Option<&str>) -> Vec<DailyPlaytime> {
+    pub fn daily_playtime(&self, days: i64, sessions: &[SessionPlaytime]) -> Vec<DailyPlaytime> {
         let days = days.clamp(1, 366);
         let now = (self.clock)();
-        let today = local_date(now as i64);
-        let first_day = today - Duration::days(days - 1);
-        let range_start = midnight_timestamp(first_day);
+        let first_day = local_date(now as i64) - Duration::days(days - 1);
+        let midnights: Vec<f64> = (0..=days)
+            .map(|offset| local_midnight(first_day + Duration::days(offset)) as f64)
+            .collect();
+        let mut buckets: Vec<DailyPlaytime> = (0..days)
+            .map(|offset| DailyPlaytime {
+                day: first_day + Duration::days(offset),
+                seconds: 0.0,
+                sessions: 0,
+            })
+            .collect();
 
-        let mut buckets: BTreeMap<Date, (f64, u64)> = BTreeMap::new();
-        let mut day = first_day;
-        while day <= today {
-            buckets.insert(day, (0.0, 0));
-            day += Duration::days(1);
-        }
-
-        for session in self.session_history(account_id, true) {
-            let session_end = session.ended_at.unwrap_or(now).min(now);
-            let mut cursor = session.started_at.max(range_start);
-            if session_end <= cursor {
+        for session in sessions {
+            if session.duration_seconds <= 0.0 {
                 continue;
             }
 
-            while cursor < session_end {
-                let current_day = local_date(cursor as i64);
-                let Some(bucket) = buckets.get_mut(&current_day) else {
+            let start = session.started_at;
+            let mut end = session.ended_at.unwrap_or(now).min(now);
+            // ! A clock set back during the session can leave it
+            // ending before it started, with time played all the same.
+            if end <= start {
+                end = start + session.duration_seconds;
+            }
+
+            // ! Below 1 when the computer slept during the session: only the
+            // total played is recorded, so it is spread over the whole span.
+            let rate = session.duration_seconds / (end - start);
+            let first = midnights
+                .partition_point(|midnight| *midnight <= start)
+                .saturating_sub(1);
+
+            for (bucket, bounds) in buckets.iter_mut().zip(midnights.windows(2)).skip(first) {
+                if bounds[0] >= end {
                     break;
-                };
-                let segment_end =
-                    session_end.min(midnight_timestamp(current_day + Duration::days(1)));
-                bucket.0 += (segment_end - cursor).max(0.0);
-                bucket.1 += 1;
-                cursor = segment_end;
+                }
+
+                let overlap = end.min(bounds[1]) - start.max(bounds[0]);
+                if overlap > 0.0 {
+                    bucket.seconds += overlap * rate;
+                    bucket.sessions += 1;
+                }
             }
         }
 
         buckets
-            .into_iter()
-            .map(|(day, (seconds, sessions))| DailyPlaytime {
-                day,
-                seconds,
-                sessions,
-            })
-            .collect()
     }
 
-    pub fn history_statistics(&self, account_id: Option<&str>) -> PlaytimeStatistics {
-        let sessions = self.session_history(account_id, true);
-        let completed: f64 = sessions
-            .iter()
-            .filter(|session| !session.active)
-            .map(|session| session.duration_seconds)
-            .sum();
-        let active: f64 = sessions
-            .iter()
-            .filter(|session| session.active)
-            .map(|session| session.duration_seconds)
-            .sum();
-
-        let persisted_total = match account_id {
-            Some(account_id) => self.account_seconds(account_id, false),
-            None => self.global_seconds(false),
-        };
-        let durations: Vec<f64> = sessions
-            .iter()
-            .map(|session| session.duration_seconds)
-            .collect();
+    pub fn history_statistics(&self, sessions: &[SessionPlaytime]) -> PlaytimeStatistics {
+        let durations = || sessions.iter().map(|session| session.duration_seconds);
 
         PlaytimeStatistics {
-            total_seconds: persisted_total + active,
-            detailed_seconds: completed + active,
             session_count: sessions.len(),
-            average_session_seconds: if durations.is_empty() {
+            average_session_seconds: if sessions.is_empty() {
                 0.0
             } else {
-                durations.iter().sum::<f64>() / durations.len() as f64
+                durations().sum::<f64>() / sessions.len() as f64
             },
-            longest_session_seconds: durations.iter().copied().fold(0.0, f64::max),
-            first_session_at: sessions.iter().map(|session| session.started_at).fold(
-                None,
-                |current: Option<f64>, value| {
-                    Some(current.map_or(value, |existing| existing.min(value)))
-                },
-            ),
+            longest_session_seconds: durations().fold(0.0, f64::max),
             history_started_at: self.state.history_started_at,
         }
     }
+}
 
-    pub(super) fn session_view(
-        &self,
-        record: &SessionRecord,
-        now: f64,
-        active: bool,
-    ) -> Option<SessionPlaytime> {
-        if record.account_id.is_empty() || record.app_id.is_empty() {
-            return None;
-        }
+fn session_view(
+    record: &SessionRecord,
+    game_name: String,
+    now: f64,
+    active: bool,
+) -> SessionPlaytime {
+    let started_at = record
+        .tracked_started_at
+        .unwrap_or(if record.started_at > 0.0 {
+            record.started_at
+        } else {
+            now
+        });
+    let ended_at = if active { None } else { record.ended_at };
+    let duration_seconds = match (active, record.duration_seconds) {
+        (true, _) => record.played_until(now),
+        (false, Some(duration)) => duration,
+        (false, None) => (ended_at.unwrap_or(now) - started_at).max(0.0),
+    };
 
-        let started_at = record
-            .tracked_started_at
-            .unwrap_or(if record.started_at > 0.0 {
-                record.started_at
-            } else {
-                now
-            });
-        let ended_at = if active { None } else { record.ended_at };
-        let duration_seconds = match (record.duration_seconds, ended_at) {
-            (Some(duration), _) => duration,
-            (None, Some(ended_at)) => (ended_at - started_at).max(0.0),
-            (None, None) => (now - started_at).max(0.0),
-        };
-
-        Some(SessionPlaytime {
-            session_id: record.session_id.clone(),
-            account_id: record.account_id.clone(),
-            account_name: record.account_name.clone(),
-            persona_name: record.persona_name.clone(),
-            app_id: record.app_id.clone(),
-            game_name: self.game_name(record),
-            launch_timestamp: if record.launch_timestamp > 0.0 {
-                record.launch_timestamp
-            } else {
-                started_at
-            },
-            started_at,
-            ended_at,
-            duration_seconds,
-            active,
-            tracking_mode: record.tracking_mode,
-            end_reason: if active {
-                None
-            } else {
-                Some(record.end_reason.unwrap_or(EndReason::Unknown))
-            },
-            exit_code: record.exit_code,
-            root_pid: record.root_pid,
-            process_create_time: record.process_create_time,
-        })
+    SessionPlaytime {
+        session_id: record.session_id.clone(),
+        account_id: record.account_id.clone(),
+        account_name: record.account_name.clone(),
+        persona_name: record.persona_name.clone(),
+        app_id: record.app_id.clone(),
+        game_name,
+        launch_timestamp: if record.launch_timestamp > 0.0 {
+            record.launch_timestamp
+        } else {
+            started_at
+        },
+        started_at,
+        ended_at,
+        duration_seconds,
+        active,
+        tracking_mode: record.tracking_mode,
+        end_reason: if active {
+            None
+        } else {
+            Some(record.end_reason.unwrap_or(EndReason::Unknown))
+        },
+        exit_code: record.exit_code,
+        root_pid: record.root_pid,
+        process_create_time: record.process_create_time,
     }
 }
 
-pub(super) fn midnight_timestamp(day: Date) -> f64 {
-    local_midnight(day) as f64
-}
-
-// ! Derived from the per-game counters `finish_session` already maintains, so a live snapshot never scans the whole session history just to count sessions.
+// ! From the counters, so a live snapshot never scans the whole session history.
 fn count_sessions(state: &PlaytimeState, account_id: Option<&str>) -> usize {
     let completed: usize = match account_id {
         Some(account_id) => state

@@ -1,7 +1,7 @@
 pub mod accounts;
 pub mod clipboard;
 pub mod dto;
-pub mod log_commands;
+pub mod logs;
 pub mod preferences;
 pub mod reports;
 pub mod snapshots;

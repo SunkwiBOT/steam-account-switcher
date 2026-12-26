@@ -1,5 +1,7 @@
-use crate::error::Result;
+use crate::error::{Result, SteamError};
 use crate::model::SteamInstallation;
+
+pub(crate) const WRITE_STEP: &str = "write_auto_login";
 
 pub fn read_auto_login(installation: &SteamInstallation) -> Result<String> {
     #[cfg(windows)]
@@ -9,31 +11,23 @@ pub fn read_auto_login(installation: &SteamInstallation) -> Result<String> {
     }
 
     #[cfg(not(windows))]
-    crate::linux_registry::read_auto_login(installation)
+    crate::vdf_registry::read_auto_login(installation)
 }
 
 // ! An empty name clears the selection.
 pub fn write_auto_login(installation: &SteamInstallation, account_name: &str) -> Result<()> {
     #[cfg(windows)]
-    {
+    let written = {
         let _ = installation;
-        crate::windows_registry::write_auto_login(account_name).map_err(|error| {
-            crate::error::SteamError::io("Unable to update the Steam registry key", error)
-        })
-    }
+        crate::windows_registry::write_auto_login(account_name)
+            .map_err(|error| SteamError::io(WRITE_STEP, error))
+    };
 
     #[cfg(not(windows))]
-    crate::linux_registry::write_auto_login(installation, account_name)
-}
+    let written = crate::vdf_registry::write_auto_login(installation, account_name);
 
-// ! Steam's own self-report of the process it believes is running, used to verify a launch instead of trusting a process named "steam" to be the real client (see `processes::launch_steam_verified`).
-pub fn read_active_process_pid(installation: &SteamInstallation) -> Result<Option<u32>> {
-    #[cfg(windows)]
-    {
-        let _ = installation;
-        Ok(crate::windows_registry::active_process_pid())
-    }
-
-    #[cfg(not(windows))]
-    crate::linux_registry::read_active_process_pid(installation)
+    written.map_err(|error| match error {
+        SteamError::Storage(error) => SteamError::Registry(error),
+        other => other,
+    })
 }

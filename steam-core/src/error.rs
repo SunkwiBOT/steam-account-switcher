@@ -1,68 +1,50 @@
-use crate::error_code::ErrorCode;
 use std::fmt;
 use std::io;
 
+use steam_kit::error::StorageError;
+
+use crate::error_code::ErrorCode;
+
 #[derive(Debug)]
 pub enum SteamError {
-    NotFound(String),
-    Vdf {
-        path: String,
-        message: String,
-    },
-    Io {
-        context: String,
-        source: io::Error,
-    },
+    Vdf { step: &'static str, offset: usize },
+    Storage(StorageError),
+    // ! Where Steam keeps the account it signs in, whatever the platform.
+    Registry(StorageError),
     Config(ErrorCode),
-    SchemaVersion {
-        context: String,
-        found: i64,
-        expected: i64,
-    },
 }
 
 impl SteamError {
-    pub fn io(context: impl Into<String>, source: io::Error) -> Self {
-        SteamError::Io {
-            context: context.into(),
-            source,
-        }
+    pub fn io(step: &'static str, source: io::Error) -> Self {
+        SteamError::Storage(StorageError::io(step, source))
     }
 
     pub fn config(message: ErrorCode) -> Self {
         SteamError::Config(message)
     }
 
-    pub fn schema_version(context: impl Into<String>, found: i64, expected: i64) -> Self {
-        SteamError::SchemaVersion {
-            context: context.into(),
-            found,
-            expected,
-        }
-    }
-
     pub fn code(&self) -> ErrorCode {
         match self {
-            SteamError::NotFound(_) => ErrorCode::NoSteamInstallation,
             SteamError::Vdf { .. } => ErrorCode::InvalidSteamFile,
-            SteamError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied => {
-                ErrorCode::FilePermission
-            }
-            SteamError::Io { .. } => ErrorCode::IoError,
+            SteamError::Storage(error) => error.code().into(),
+            SteamError::Registry(_) => ErrorCode::SteamRegistryFailed,
             SteamError::Config(code) => *code,
-            SteamError::SchemaVersion { .. } => ErrorCode::DatabaseVersionMismatch,
         }
     }
 
-    // ! Bounded, safe facts only: an `io::ErrorKind` name or schema version numbers. Never a path, URL, token or raw message, any of which could leak user data into the log.
+    // ! Safe to log: never a path or a raw message.
     pub fn detail(&self) -> Option<String> {
         match self {
-            SteamError::Io { source, .. } => Some(format!("kind={:?}", source.kind())),
-            SteamError::SchemaVersion {
-                found, expected, ..
-            } => Some(format!("found={found} expected={expected}")),
-            SteamError::NotFound(_) | SteamError::Vdf { .. } | SteamError::Config(_) => None,
+            SteamError::Vdf { step, offset } => Some(format!("step={step} offset={offset}")),
+            SteamError::Storage(error) | SteamError::Registry(error) => Some(error.detail()),
+            SteamError::Config(_) => None,
         }
+    }
+}
+
+impl From<StorageError> for SteamError {
+    fn from(error: StorageError) -> Self {
+        SteamError::Storage(error)
     }
 }
 
@@ -75,8 +57,8 @@ impl fmt::Display for SteamError {
 impl std::error::Error for SteamError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            SteamError::Io { source, .. } => Some(source),
-            _ => None,
+            SteamError::Storage(error) | SteamError::Registry(error) => error.source(),
+            SteamError::Vdf { .. } | SteamError::Config(_) => None,
         }
     }
 }

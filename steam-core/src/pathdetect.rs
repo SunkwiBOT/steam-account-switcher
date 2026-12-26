@@ -1,4 +1,4 @@
-// ! Linux users can have several clients at once (distribution package, Flatpak and Snap), so the detector returns them all and lets the UI decide.
+// ! Linux users can have several clients at once: distribution package, Flatpak and Snap.
 
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,15 @@ pub fn detect_all() -> Vec<SteamInstallation> {
     rank_candidates(windows_candidates())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn detect_all() -> Vec<SteamInstallation> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    rank_candidates(macos_candidates(&home))
+}
+
+#[cfg(target_os = "linux")]
 pub fn detect_all() -> Vec<SteamInstallation> {
     let Some(home) = home_dir() else {
         return Vec::new();
@@ -66,7 +74,7 @@ fn rank_candidates(candidates: Vec<SteamInstallation>) -> Vec<SteamInstallation>
     unique
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 const CUSTOM_SUBPATHS: [&str; 7] = [
     "",
     ".steam/steam",
@@ -77,25 +85,49 @@ const CUSTOM_SUBPATHS: [&str; 7] = [
     "Steam",
 ];
 
+#[cfg(target_os = "macos")]
+const CUSTOM_SUBPATHS: [&str; 3] = ["", "Library/Application Support/Steam", "Steam"];
+
 #[cfg(windows)]
 const CUSTOM_SUBPATHS: [&str; 2] = ["", "Steam"];
 
-pub fn from_custom_path(path: &Path) -> Option<SteamInstallation> {
-    let base = crate::model::resolve(&crate::model::expand_home(path));
+pub fn from_custom_path(path: &Path) -> Result<SteamInstallation, ErrorCode> {
+    #[cfg(windows)]
+    {
+        custom_installation(path)
+    }
+    #[cfg(not(windows))]
+    {
+        custom_installation(path, home_dir().as_deref())
+    }
+}
+
+fn custom_installation(
+    path: &Path,
+    #[cfg(not(windows))] home: Option<&Path>,
+) -> Result<SteamInstallation, ErrorCode> {
+    let base = resolve(path);
     if !base.is_dir() {
-        return None;
+        return Err(ErrorCode::FolderNotFound);
     }
 
-    let root = CUSTOM_SUBPATHS
+    let candidates = CUSTOM_SUBPATHS.map(|relative| {
+        if relative.is_empty() {
+            base.clone()
+        } else {
+            base.join(relative)
+        }
+    });
+    // ! `~/.steam` holds the registry and, one level below, the folder with the accounts.
+    let root = candidates
         .iter()
-        .map(|relative| {
-            if relative.is_empty() {
-                base.clone()
-            } else {
-                base.join(relative)
-            }
+        .find(|candidate| candidate.join("config/loginusers.vdf").is_file())
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| looks_like_steam_root(candidate))
         })
-        .find(|candidate| looks_like_steam_root(candidate))?;
+        .ok_or(ErrorCode::NotSteamFolder)?;
 
     #[cfg(windows)]
     {
@@ -105,86 +137,35 @@ pub fn from_custom_path(path: &Path) -> Option<SteamInstallation> {
         } else {
             vec!["steam.exe".to_string()]
         };
-        Some(build_installation_windows(&root, command))
+        Ok(build_installation_windows(root, command))
     }
 
     #[cfg(not(windows))]
     {
-        let kind = custom_kind(&root);
+        let kind = custom_kind(root);
         let commands = match kind {
             InstallKind::Flatpak => {
                 command_candidates(&[&["flatpak", "run", "com.valvesoftware.Steam"]])
             }
             InstallKind::Snap => command_candidates(&[&["snap", "run", "steam"], &["steam"]]),
-            _ => native_custom_commands(&root),
+            _ => native_custom_commands(root),
         };
-        let registry = [base.join("registry.vdf"), root.join("registry.vdf")];
-        let prefix = base.parent().map(Path::to_path_buf);
-        Some(build_installation(
-            kind, &root, &registry, &commands, prefix,
-        ))
+        let prefix = custom_prefix(kind, root, home);
+        let mut registry = vec![base.join("registry.vdf"), root.join("registry.vdf")];
+        registry.extend(prefix.iter().map(|prefix| prefix.join("registry.vdf")));
+        Ok(build_installation(kind, root, &registry, &commands, prefix))
     }
 }
 
-pub fn looks_like_steam_root(path: &Path) -> bool {
-    path.join("config/loginusers.vdf").is_file()
-        || path.join("registry.vdf").is_file()
-        || path.join("steamapps").is_dir()
+// ! `steamapps` alone proves nothing: every library folder on another disk has one.
+fn looks_like_steam_root(path: &Path) -> bool {
+    path.join("registry.vdf").is_file()
         || path.join("userdata").is_dir()
         || path.join("steam.exe").is_file()
         || path.join("steam.sh").is_file()
 }
 
-// ! Why a folder is, or is not, usable as a Steam root: Steam is often installed but never signed in, which is not the same as "not found".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SteamFolder {
-    NotADirectory,
-    NotSteam,
-    NeverSignedIn,
-    Usable,
-}
-
-impl SteamFolder {
-    pub fn message(self) -> &'static str {
-        match self {
-            SteamFolder::NotADirectory => ErrorCode::FolderNotFound.as_str(),
-            SteamFolder::NotSteam => ErrorCode::NotSteamFolder.as_str(),
-            SteamFolder::NeverSignedIn => ErrorCode::SteamNeverSignedIn.as_str(),
-            SteamFolder::Usable => ErrorCode::SteamInstallationReady.as_str(),
-        }
-    }
-}
-
-// ! Classifies a single folder, used for the picker and for later reads so a path can never be accepted by one and rejected by the other.
-pub fn classify_steam_folder(path: &Path) -> SteamFolder {
-    if !path.is_dir() {
-        return SteamFolder::NotADirectory;
-    }
-    if path.join("config/loginusers.vdf").is_file() {
-        return SteamFolder::Usable;
-    }
-    if looks_like_steam_root(path) {
-        return SteamFolder::NeverSignedIn;
-    }
-    SteamFolder::NotSteam
-}
-
-pub fn classify_custom_path(path: &Path) -> SteamFolder {
-    let base = crate::model::resolve(&crate::model::expand_home(path));
-    let classification = classify_steam_folder(&base);
-    if classification != SteamFolder::Usable && classification != SteamFolder::NotADirectory {
-        for relative in CUSTOM_SUBPATHS.iter().filter(|entry| !entry.is_empty()) {
-            match classify_steam_folder(&base.join(relative)) {
-                SteamFolder::Usable => return SteamFolder::Usable,
-                SteamFolder::NeverSignedIn => return SteamFolder::NeverSignedIn,
-                _ => {}
-            }
-        }
-    }
-    classification
-}
-
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn custom_kind(root: &Path) -> InstallKind {
     let text = root.to_string_lossy().to_ascii_lowercase();
     if text.contains(".var/app/com.valvesoftware.steam") {
@@ -196,7 +177,37 @@ fn custom_kind(root: &Path) -> InstallKind {
     }
 }
 
-#[cfg(not(windows))]
+// ! Wherever its data folder is, a Linux client keeps its registry and its pid in `.steam` under the home folder it sees, which a Flatpak or Snap one has to itself.
+#[cfg(target_os = "linux")]
+fn custom_prefix(kind: InstallKind, root: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let client_home = match kind {
+        InstallKind::Flatpak => root.ancestors().find(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("com.valvesoftware.Steam"))
+        }),
+        InstallKind::Snap => root.ancestors().find(|folder| {
+            folder
+                .parent()
+                .is_some_and(|parent| parent.ends_with("snap/steam"))
+        }),
+        _ => home,
+    };
+
+    client_home.map(|folder| folder.join(".steam"))
+}
+
+#[cfg(target_os = "macos")]
+fn custom_prefix(_kind: InstallKind, _root: &Path, _home: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn custom_kind(_root: &Path) -> InstallKind {
+    InstallKind::Native
+}
+
+#[cfg(target_os = "linux")]
 fn linux_candidates(home: &Path) -> Vec<SteamInstallation> {
     let mut candidates = Vec::new();
 
@@ -206,7 +217,6 @@ fn linux_candidates(home: &Path) -> Vec<SteamInstallation> {
         home.join(".steam/root"),
         home.join(".steam/debian-installation"),
     ];
-    // ! A non-default XDG_DATA_HOME moves the install somewhere else entirely.
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         let steam = PathBuf::from(xdg).join("Steam");
         if !native_roots.contains(&steam) {
@@ -268,6 +278,24 @@ fn linux_candidates(home: &Path) -> Vec<SteamInstallation> {
     candidates
 }
 
+// ! The bundle at `/Applications/Steam.app` is a stub that hands off to the real
+// client under the data root, so this path stays the same whichever folder is read.
+#[cfg(target_os = "macos")]
+const MACOS_STEAM_EXECUTABLE: &str = "/Applications/Steam.app/Contents/MacOS/steam_osx";
+
+#[cfg(target_os = "macos")]
+fn macos_candidates(home: &Path) -> Vec<SteamInstallation> {
+    let root = home.join("Library/Application Support/Steam");
+    let commands = command_candidates(&[&[MACOS_STEAM_EXECUTABLE]]);
+    vec![build_installation(
+        InstallKind::Native,
+        &root,
+        &[],
+        &commands,
+        None,
+    )]
+}
+
 #[cfg(windows)]
 fn windows_candidates() -> Vec<SteamInstallation> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -309,8 +337,9 @@ fn command_candidates(commands: &[&[&str]]) -> Vec<Vec<String>> {
         .collect()
 }
 
-// ! A custom root's own `steam.sh` (the classic Linux Runtime layout) is preferred over whatever `steam` resolves to on `PATH`, keeping the launch tied to the edited installation.
-#[cfg(not(windows))]
+// ! A custom root's own `steam.sh` comes before the
+// `steam` of `PATH`, which may start another installation.
+#[cfg(target_os = "linux")]
 fn native_custom_commands(root: &Path) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
     let launcher = root.join("steam.sh");
@@ -319,6 +348,11 @@ fn native_custom_commands(root: &Path) -> Vec<Vec<String>> {
     }
     commands.extend(command_candidates(&[&["steam"], &["steam-native"]]));
     commands
+}
+
+#[cfg(target_os = "macos")]
+fn native_custom_commands(_root: &Path) -> Vec<Vec<String>> {
+    command_candidates(&[&[MACOS_STEAM_EXECUTABLE]])
 }
 
 #[cfg(not(windows))]
@@ -364,7 +398,8 @@ fn build_installation_windows(root: &Path, launch_command: Vec<String>) -> Steam
         kind: InstallKind::Windows,
         config_dir: config_dir.clone(),
         loginusers_path: config_dir.join("loginusers.vdf"),
-        // ! The Windows client stores auto-login state in the real registry, so this path only exists for diagnostics.
+        // ! The Windows client keeps auto-login in the real
+        // registry: this path only exists for diagnostics.
         registry_path: root.join("registry.vdf"),
         userdata_dir: root.join("userdata"),
         launch_command,
@@ -388,7 +423,8 @@ fn choose_launch_command(commands: &[Vec<String>]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ! The registry file is shared by every native candidate, so it only counts once the candidate's own folder exists; otherwise missing roots would be listed.
+// ! The registry file is shared by every native candidate: without
+// the check of its own folder, missing roots would be listed.
 fn looks_installed(installation: &SteamInstallation) -> bool {
     installation.root.is_dir()
         && (installation.config_dir.is_dir()

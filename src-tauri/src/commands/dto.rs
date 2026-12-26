@@ -1,4 +1,8 @@
 use serde::Serialize;
+use steam_core::error_code::ErrorCode;
+use steam_kit::authenticator::VaultStatusDto;
+use steam_kit::locale::Language;
+use steam_kit::preferences::{SearchScope, UpdateInterval, VaultLockInterval};
 use ts_rs::TS;
 
 #[derive(Serialize, TS)]
@@ -11,22 +15,23 @@ pub struct InstallationDto {
 #[derive(Serialize, TS)]
 pub struct InstallationSettingDto {
     pub root: String,
-    pub kind: steam_core::model::InstallKind,
+    pub kind: Option<steam_core::model::InstallKind>,
+    pub error: Option<ErrorCode>,
     pub custom: bool,
     pub hidden: bool,
 }
 
 #[derive(Serialize, TS)]
 pub struct SettingsDto {
-    pub language: crate::locale::Language,
+    pub language: Language,
     pub resolved_language: String,
     pub show_installation_selector: bool,
     pub tracking_enabled: bool,
     pub tracking_history: Vec<TrackingHistoryDto>,
     pub close_to_tray: bool,
-    pub update_interval: crate::settings::UpdateInterval,
-    pub search_scope: crate::settings::SearchScope,
-    pub vault_lock_interval: crate::settings::VaultLockInterval,
+    pub update_interval: UpdateInterval,
+    pub search_scope: SearchScope,
+    pub vault_lock_interval: VaultLockInterval,
     #[ts(type = "number | null")]
     pub last_update_check_at: Option<u64>,
     pub entries: Vec<InstallationSettingDto>,
@@ -69,15 +74,7 @@ pub struct AccountDto {
     pub folder_id: Option<String>,
     pub has_authenticator: bool,
     pub has_authenticator_session: bool,
-}
-
-#[derive(Serialize, TS)]
-pub struct VaultStatusDto {
-    #[serde(flatten)]
-    #[ts(flatten)]
-    pub status: steam_core::authenticator::VaultStatus,
-    #[ts(type = "number | null")]
-    pub lock_in_seconds: Option<u64>,
+    pub pending: bool,
 }
 
 #[derive(Serialize, TS)]
@@ -110,7 +107,7 @@ pub struct SnapshotDto {
     pub steam_ids_visible: bool,
     pub machine_seconds: f64,
     pub active_games: Vec<ActiveGameDto>,
-    pub tracker_ready: bool,
+    pub playtime_error: Option<ErrorCode>,
     pub steam_running: bool,
     pub rank_templates: Vec<RankTemplateDto>,
     pub settings: SettingsDto,
@@ -119,9 +116,16 @@ pub struct SnapshotDto {
 }
 
 #[derive(Serialize, TS)]
+pub struct CreatedFolderDto {
+    pub folder_id: String,
+    pub snapshot: SnapshotDto,
+}
+
+#[derive(Serialize, TS)]
 pub struct SwitchResultDto {
     pub snapshot: SnapshotDto,
     pub outcome: steam_core::accounts::SwitchOutcomeKind,
+    pub steam_asks_which_account: bool,
 }
 
 #[derive(Serialize, TS)]
@@ -130,10 +134,11 @@ pub struct AccountPlaytimeCellDto {
     pub seconds: f64,
     pub session_count: usize,
 }
+
 #[derive(Serialize, TS)]
 pub struct PlaytimeSnapshotDto {
     pub machine_seconds: f64,
-    pub tracker_ready: bool,
+    pub playtime_error: Option<ErrorCode>,
     pub accounts: Vec<AccountPlaytimeCellDto>,
     pub active_games: Vec<ActiveGameDto>,
 }
@@ -164,6 +169,7 @@ pub struct AccountPlaytimeDto {
     pub account_id: String,
     pub display_name: String,
     pub account_name: String,
+    pub persona_name: String,
     pub initial: String,
     pub avatar: Option<String>,
     pub games: usize,
@@ -175,10 +181,10 @@ pub struct AccountPlaytimeDto {
 pub struct SessionDto {
     pub session_id: String,
     pub account_id: String,
-    pub account_name: String,
+    pub account_name: Option<String>,
+    pub persona_name: String,
     pub display_name: String,
     pub initial: String,
-    pub avatar: Option<String>,
     pub game_name: String,
     pub app_id: String,
     pub started_at: f64,
@@ -234,9 +240,7 @@ pub struct ReportDto {
     pub games: Vec<GameDto>,
     pub machine_games: Vec<MachineGameDto>,
     pub accounts: Vec<AccountPlaytimeDto>,
-    pub daily7: Vec<DailyPointDto>,
-    pub daily30: Vec<DailyPointDto>,
-    pub daily90: Vec<DailyPointDto>,
+    pub daily: Vec<DailyPointDto>,
     pub sessions: Vec<SessionDto>,
     pub machine: bool,
 }
@@ -262,21 +266,7 @@ pub struct AppInfoDto {
     pub version: String,
     pub repository: String,
     pub backup_extension: String,
-}
-
-#[derive(Serialize, TS)]
-pub struct UpdateInfoDto {
-    pub version: String,
-    pub current_version: String,
-    pub notes: Option<String>,
-}
-
-#[derive(Clone, Serialize, TS)]
-pub struct UpdateProgressDto {
-    #[ts(type = "number")]
-    pub downloaded: u64,
-    #[ts(type = "number | null")]
-    pub total: Option<u64>,
+    pub max_note_bytes: usize,
 }
 
 #[derive(Serialize, TS)]

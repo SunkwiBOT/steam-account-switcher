@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
+use steam_kit::storage::{rusqlite, Database};
+
 use crate::error::Result;
 use crate::model::SteamAccount;
 use crate::ranks::{self, DEFAULT_TEMPLATE, UNRANKED};
-use crate::storage::Database;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankChoice {
@@ -27,7 +28,7 @@ impl RankStore {
     // ! A database that cannot be read starts empty: the account then shows as unranked instead of blocking the application.
     pub fn load(database: Database) -> Self {
         let entries = database
-            .read("Read rank choices", |connection| {
+            .read("read_ranks", |connection| {
                 let mut statement =
                     connection.prepare("SELECT steam_id, template, rank FROM rank_choice")?;
                 let rows = statement.query_map([], |row| {
@@ -65,8 +66,10 @@ impl RankStore {
         }
     }
 
-    pub fn set_rank(
-        &mut self,
+    // ! Leaves this copy as it is, so the state lock is not
+    // held during the write; `apply` then records the choice.
+    pub fn save_rank(
+        &self,
         account: &SteamAccount,
         template: &str,
         value: &str,
@@ -78,34 +81,48 @@ impl RankStore {
         };
         let value = ranks::normalize(&template, value);
         let key = account_key(account);
-        self.database
-            .transaction("Save rank choice", |transaction| {
-                transaction.execute(
-                    "INSERT INTO rank_choice (steam_id, account_name, persona_name, template, rank)
+        self.database.transaction("save_rank", |transaction| {
+            transaction.execute(
+                "INSERT INTO rank_choice (steam_id, account_name, persona_name, template, rank)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(steam_id) DO UPDATE SET
                     account_name = excluded.account_name,
                     persona_name = excluded.persona_name,
                     template = excluded.template,
                     rank = excluded.rank",
-                    (
-                        &key,
-                        &account.account_name,
-                        &account.persona_name,
-                        &template,
-                        &value,
-                    ),
-                )?;
-                Ok(())
-            })?;
+                (
+                    &key,
+                    &account.account_name,
+                    &account.persona_name,
+                    &template,
+                    &value,
+                ),
+            )?;
+            Ok(())
+        })?;
+        Ok(RankChoice { template, value })
+    }
+
+    // ! As `save_rank`: `forget` then drops the choice from this copy.
+    pub fn delete_rank(&self, steam_id: &str) -> Result<()> {
+        self.database.transaction("delete_rank", |transaction| {
+            transaction.execute("DELETE FROM rank_choice WHERE steam_id = ?1", [steam_id])
+        })?;
+        Ok(())
+    }
+
+    pub fn forget(&mut self, steam_id: &str) {
+        self.entries.remove(steam_id);
+    }
+
+    pub fn apply(&mut self, account: &SteamAccount, choice: RankChoice) {
         self.entries.insert(
-            key,
+            account_key(account),
             Entry {
-                template: template.clone(),
-                rank: value.clone(),
+                template: choice.template,
+                rank: choice.value,
             },
         );
-        Ok(RankChoice { template, value })
     }
 }
 

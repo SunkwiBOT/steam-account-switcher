@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use crate::accounts::read_vdf;
 use crate::model::{expand_home, SteamInstallation};
 
-// ! Nothing is downloaded: unknown games simply keep their app id.
 #[derive(Debug)]
 pub struct SteamGameCatalog {
     installation: SteamInstallation,
@@ -24,7 +23,7 @@ impl SteamGameCatalog {
         let mut roots = vec![self.installation.root.clone()];
 
         let library_file = self.installation.root.join("steamapps/libraryfolders.vdf");
-        let Ok(data) = read_vdf(&library_file) else {
+        let Ok(data) = read_vdf("read_libraries", &library_file) else {
             return roots;
         };
 
@@ -83,7 +82,7 @@ impl SteamGameCatalog {
                 continue;
             }
 
-            let Ok(data) = read_vdf(&manifest) else {
+            let Ok(data) = read_vdf("read_game", &manifest) else {
                 continue;
             };
             let name = data

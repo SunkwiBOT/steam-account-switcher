@@ -1,3 +1,4 @@
 [advisories]
-# ! RUSTSEC-2023-0071 (rsa 0.9, pulled by steamguard): only RsaPublicKey::encrypt is used, to encrypt the password for Steam's login, so the Marvin timing side-channel on private-key decryption does not apply.
+# ! RUSTSEC-2023-0071 (rsa, through steamguard): the Marvin attack
+# needs a private key, and only the public one of Steam is used here.
 ignore = ["RUSTSEC-2023-0071"]

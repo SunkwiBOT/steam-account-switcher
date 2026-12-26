@@ -1,0 +1,38 @@
+@import "tailwindcss";
+@import "@sunkwi/steam-kit/styles/kit.css";
+
+:root {
+  --on-accent: #0b1118;
+  --busy: rgb(8 12 18 / 60%);
+  --busy-card: rgb(8 12 18 / 45%);
+  --current-glow: rgb(31 122 63 / 35%);
+  --caption-initial: 0.875rem;
+  --chosen-hover: var(--text-bright);
+  --dialog-body-top: 0;
+  --dialog-body-top-radius: 0;
+  --menu-icon-radius: 0.1875rem;
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+
+  --shadow-current-account: inset 0 0 0 1px var(--current), 0 0 14px var(--current-glow);
+
+  --color-busy: var(--busy);
+  --color-busy-card: var(--busy-card);
+
+  --leading-prose: 1.45;
+
+  --background-image-grip:
+    linear-gradient(
+      135deg,
+      transparent 45%,
+      currentcolor 45% 55%,
+      transparent 55% 70%,
+      currentcolor 70% 80%,
+      transparent 80%
+    );
+
+  --shadow-table-head: inset -1px 0 0 var(--border), inset 0 -1px 0 var(--border);
+  --shadow-table-row: inset 0 -1px 0 var(--grid);
+}

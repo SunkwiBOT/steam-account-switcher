@@ -1,8 +1,13 @@
+use steam_kit::authenticator::VaultStatusDto;
+use steam_kit::desktop::tray;
+use steam_kit::logging;
+
 use super::dto::*;
-use crate::{avatars, state::AppState};
-use steam_core::metadata::RankChoice;
+use crate::avatars;
+use crate::state::AppState;
+use steam_core::error_code::ErrorCode;
 use steam_core::model::{is_selected_account, masked_identity, MASKED_LABEL};
-use steam_core::playtime::ActiveGame;
+use steam_core::playtime::{ActiveGame, PlaytimeTracker};
 use steam_core::ranks;
 use tauri::State;
 
@@ -43,15 +48,17 @@ fn masked_account_name(account: &steam_core::model::SteamAccount, masked: bool) 
     }
 }
 
+fn playtime_error(tracker: &PlaytimeTracker) -> Option<ErrorCode> {
+    tracker.unread().map(|_| ErrorCode::PlaytimeUnavailable)
+}
+
 pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
+    let revision = state.next_snapshot_revision();
     let accounts = state.display_accounts();
     let inner = state.lock();
-    let revision = state.next_snapshot_revision();
     let tracker = inner.tracker.clone();
     let ranks = inner.ranks.clone();
-    let masked = inner.masked;
     let accounts_error = inner.accounts_error.map(|code| code.as_str().to_string());
-    let steam_ids_visible = inner.steam_ids_visible;
     let local_ids: Vec<String> = inner
         .accounts
         .iter()
@@ -61,31 +68,25 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
     let installations = inner.installations.clone();
     let detected = inner.detected.clone();
     let custom = inner.custom.clone();
+    let unusable = inner.unusable.clone();
     let settings_data = inner.settings.data().clone();
     let database_path = state.database.path().display().to_string();
     let selected = inner.selected;
-    let vault_lock_in_seconds = inner.unlocked_at.and_then(|unlocked_at| {
-        settings_data
-            .vault_lock_interval
-            .seconds()
-            .map(|seconds| seconds.saturating_sub(unlocked_at.elapsed().as_secs()))
-    });
-    let manager = inner.manager.clone();
+    let vault_lock_in_seconds = inner.vault_lock_in_seconds();
     drop(inner);
-    // ! Enumerating every process takes a while, so it runs after releasing the state lock to avoid blocking the tray and window close handler.
-    let steam_running = manager
-        .as_ref()
-        .map(|manager| manager.is_steam_running())
-        .unwrap_or(false);
-    let (authenticators, configured_ids, vault_status) = {
-        let authenticator = state.authenticator();
-        let guard = authenticator
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        (guard.accounts(), guard.configured_ids(), guard.status())
+    let masked = settings_data.masked();
+    let steam_running = state.is_steam_running();
+    let (authenticators, configured_ids, pending_ids, vault_status) = {
+        let guard = state.authenticator();
+        (
+            guard.accounts(),
+            guard.configured_ids(),
+            guard.pending_ids(),
+            guard.status(),
+        )
     };
 
-    let (machine_seconds, active_games, tracker_ready, per_account) = match &tracker {
+    let (machine_seconds, active_games, playtime_error, per_account) = match &tracker {
         Some(tracker) => match tracker.lock() {
             Ok(tracker) => {
                 let per_account: Vec<(String, f64, usize)> = accounts
@@ -93,7 +94,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
                     .map(|account| {
                         (
                             account.steam_id.clone(),
-                            tracker.account_seconds(&account.steam_id, true),
+                            tracker.account_seconds(&account.steam_id),
                             tracker.session_count(Some(&account.steam_id)),
                         )
                     })
@@ -103,25 +104,23 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
                     .into_iter()
                     .map(active_game_dto)
                     .collect();
-                let machine = tracker.global_seconds(true);
-                let ready = tracker.enabled() && tracker.log_path().exists();
-                (machine, active, ready, per_account)
+                let machine = tracker.global_seconds();
+                (machine, active, playtime_error(&tracker), per_account)
             }
-            Err(_) => (0.0, Vec::new(), false, Vec::new()),
+            Err(_) => (
+                0.0,
+                Vec::new(),
+                Some(ErrorCode::PlaytimeUnavailable),
+                Vec::new(),
+            ),
         },
-        None => (0.0, Vec::new(), false, Vec::new()),
+        None => (0.0, Vec::new(), None, Vec::new()),
     };
 
     let account_dtos: Vec<AccountDto> = accounts
         .iter()
         .map(|account| {
-            let choice = ranks
-                .as_ref()
-                .map(|store| store.choice_for(account))
-                .unwrap_or(RankChoice {
-                    template: ranks::DEFAULT_TEMPLATE.to_string(),
-                    value: ranks::UNRANKED.to_string(),
-                });
+            let choice = ranks.choice_for(account);
             let kind = ranks::template(&choice.template)
                 .map(|template| template.kind)
                 .unwrap_or(ranks::RankKind::Tiered);
@@ -150,6 +149,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
                 is_local,
                 session_count: playtime.1,
                 color: settings_data
+                    .folders
                     .account_color(&account.steam_id)
                     .map(str::to_string),
                 note: settings_data
@@ -157,6 +157,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
                     .map(str::to_string),
                 folder_id: if is_local {
                     settings_data
+                        .folders
                         .account_folder(&account.steam_id)
                         .filter(|id| *id != crate::retained_accounts::SAVED_GUARD_FOLDER_ID)
                         .map(str::to_string)
@@ -164,6 +165,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
                     Some(crate::retained_accounts::SAVED_GUARD_FOLDER_ID.to_string())
                 },
                 has_authenticator: configured_ids.contains(&account.steam_id),
+                pending: pending_ids.contains(&account.steam_id),
                 has_authenticator_session: authenticators
                     .iter()
                     .any(|entry| entry.steam_id == account.steam_id && entry.has_tokens),
@@ -174,6 +176,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
 
     let mut folders: Vec<FolderDto> = settings_data
         .folders
+        .list
         .iter()
         .filter(|folder| folder.id != crate::retained_accounts::SAVED_GUARD_FOLDER_ID)
         .map(|folder| FolderDto {
@@ -226,16 +229,29 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
             database_path,
             entries: detected
                 .iter()
-                .chain(custom.iter())
-                .map(|installation| {
+                .map(|installation| (installation, false))
+                .chain(custom.iter().map(|installation| (installation, true)))
+                .map(|(installation, custom)| {
                     let root = crate::state::root_key(installation);
                     InstallationSettingDto {
-                        kind: installation.kind,
-                        custom: settings_data.is_custom(&root),
+                        kind: Some(installation.kind),
+                        error: None,
+                        custom: custom || settings_data.is_custom(&root),
                         hidden: settings_data.is_hidden(&root),
                         root,
                     }
                 })
+                .chain(
+                    unusable
+                        .into_iter()
+                        .map(|(root, error)| InstallationSettingDto {
+                            root,
+                            kind: None,
+                            error: Some(error),
+                            custom: true,
+                            hidden: false,
+                        }),
+                )
                 .collect(),
             vault_offer_dismissed: settings_data.vault_offer_dismissed,
         },
@@ -253,10 +269,10 @@ pub(crate) fn build_snapshot(state: &AppState) -> SnapshotDto {
         accounts: account_dtos,
         accounts_error,
         masked,
-        steam_ids_visible,
+        steam_ids_visible: settings_data.show_steam_ids,
         machine_seconds,
         active_games,
-        tracker_ready,
+        playtime_error,
         steam_running,
         rank_templates: rank_templates(),
         vault: VaultStatusDto {
@@ -280,7 +296,7 @@ pub fn playtime_snapshot(state: State<'_, AppState>) -> PlaytimeSnapshotDto {
     let Some(tracker) = tracker else {
         return PlaytimeSnapshotDto {
             machine_seconds: 0.0,
-            tracker_ready: false,
+            playtime_error: None,
             accounts: Vec::new(),
             active_games: Vec::new(),
         };
@@ -289,7 +305,7 @@ pub fn playtime_snapshot(state: State<'_, AppState>) -> PlaytimeSnapshotDto {
     let Ok(tracker) = tracker.lock() else {
         return PlaytimeSnapshotDto {
             machine_seconds: 0.0,
-            tracker_ready: false,
+            playtime_error: Some(ErrorCode::PlaytimeUnavailable),
             accounts: Vec::new(),
             active_games: Vec::new(),
         };
@@ -298,7 +314,7 @@ pub fn playtime_snapshot(state: State<'_, AppState>) -> PlaytimeSnapshotDto {
     let cells: Vec<AccountPlaytimeCellDto> = accounts
         .iter()
         .map(|account| {
-            let seconds = tracker.account_seconds(&account.steam_id, true);
+            let seconds = tracker.account_seconds(&account.steam_id);
             let session_count = tracker.session_count(Some(&account.steam_id));
             AccountPlaytimeCellDto {
                 steam_id: account.steam_id.clone(),
@@ -308,10 +324,10 @@ pub fn playtime_snapshot(state: State<'_, AppState>) -> PlaytimeSnapshotDto {
         })
         .collect();
 
-    let machine_seconds = tracker.global_seconds(true);
+    let machine_seconds = tracker.global_seconds();
     PlaytimeSnapshotDto {
         machine_seconds,
-        tracker_ready: tracker.enabled() && tracker.log_path().exists(),
+        playtime_error: playtime_error(&tracker),
         accounts: cells,
         active_games: tracker
             .active_games()
@@ -323,8 +339,8 @@ pub fn playtime_snapshot(state: State<'_, AppState>) -> PlaytimeSnapshotDto {
 
 #[tauri::command(async)]
 pub fn refresh(app: tauri::AppHandle, state: State<'_, AppState>) -> SnapshotDto {
-    crate::logging::write("action=refresh status=requested");
+    logging::write("action=refresh status=requested");
     state.refresh_accounts();
-    crate::tray::refresh_menu(&app);
+    tray::refresh_menu(&app);
     build_snapshot(&state)
 }

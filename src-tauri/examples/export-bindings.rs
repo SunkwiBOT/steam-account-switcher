@@ -1,9 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use steam_account_switcher_lib::commands::dto;
-use steam_account_switcher_lib::locale::Language;
-use steam_account_switcher_lib::logging::LogSnapshot;
-use steam_account_switcher_lib::settings::{SearchScope, UpdateInterval, VaultLockInterval};
+use steam_kit::authenticator::{
+    CodeInfo, ConfirmationItem, ConfirmationKind, GuardKind, GuardMethod, LinkConfirmKind,
+    LinkStart, LinkStatus, LoginBegin, LoginResult, VaultStatusDto,
+};
+use steam_kit::desktop::updates::{UpdateInfoDto, UpdateProgressDto};
+use steam_kit::locale::Language;
+use steam_kit::logging::LogSnapshot;
+use steam_kit::preferences::{SearchScope, UpdateInterval, VaultLockInterval};
 use ts_rs::{Config, TS};
 
 fn config(out_dir: &Path) -> Config {
@@ -43,10 +48,11 @@ fn main() {
     export::<dto::TrackingHistoryDto>(&cfg);
     export::<dto::TrackingInstallationDto>(&cfg);
     export::<dto::AccountDto>(&cfg);
-    export::<dto::VaultStatusDto>(&cfg);
+    export::<VaultStatusDto>(&cfg);
     export::<dto::FolderDto>(&cfg);
     export::<dto::ActiveGameDto>(&cfg);
     export::<dto::SnapshotDto>(&cfg);
+    export::<dto::CreatedFolderDto>(&cfg);
     export::<dto::SwitchResultDto>(&cfg);
     export::<steam_core::accounts::SwitchOutcomeKind>(&cfg);
     export::<dto::AccountPlaytimeCellDto>(&cfg);
@@ -61,24 +67,22 @@ fn main() {
     export::<dto::RankTemplateDto>(&cfg);
     export::<dto::RankEntryDto>(&cfg);
     export::<dto::AppInfoDto>(&cfg);
-    export::<dto::UpdateInfoDto>(&cfg);
-    export::<dto::UpdateProgressDto>(&cfg);
+    export::<UpdateInfoDto>(&cfg);
+    export::<UpdateProgressDto>(&cfg);
     export::<dto::BackupImportDto>(&cfg);
     export::<steam_core::model::InstallKind>(&cfg);
     export::<steam_core::ranks::RankKind>(&cfg);
     export::<LogSnapshot>(&cfg);
 
     export::<steam_core::error_code::ErrorCode>(&cfg);
-    export::<steam_core::authenticator::VaultStatus>(&cfg);
-    export::<steam_core::authenticator::StoredAuthenticator>(&cfg);
-    export::<steam_core::authenticator::CodeInfo>(&cfg);
-    export::<steam_core::authenticator::ConfirmationKind>(&cfg);
-    export::<steam_core::authenticator::LinkStatus>(&cfg);
-    export::<steam_core::authenticator::LinkConfirmKind>(&cfg);
-    export::<steam_core::authenticator::ConfirmationItem>(&cfg);
-    export::<steam_core::authenticator::GuardMethod>(&cfg);
-    export::<steam_core::authenticator::GuardKind>(&cfg);
-    export::<steam_core::authenticator::LoginBegin>(&cfg);
-    export::<steam_core::authenticator::LoginResult>(&cfg);
-    export::<steam_core::authenticator::LinkStart>(&cfg);
+    export::<CodeInfo>(&cfg);
+    export::<ConfirmationKind>(&cfg);
+    export::<LinkStatus>(&cfg);
+    export::<LinkConfirmKind>(&cfg);
+    export::<ConfirmationItem>(&cfg);
+    export::<GuardMethod>(&cfg);
+    export::<GuardKind>(&cfg);
+    export::<LoginBegin>(&cfg);
+    export::<LoginResult>(&cfg);
+    export::<LinkStart>(&cfg);
 }

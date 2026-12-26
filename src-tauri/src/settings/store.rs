@@ -1,26 +1,43 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Transaction};
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use steam_core::error::SteamError;
 use steam_core::error_code::ErrorCode;
-use steam_core::storage::Database;
+use steam_core::model::without_verbatim_prefix;
+use steam_kit::folders::Folders;
+use steam_kit::logging;
+use steam_kit::storage::rusqlite::{self, Connection, OptionalExtension, Transaction};
+use steam_kit::storage::{put_setting, read_setting, Database};
+use steam_kit::util::write_private;
 
-use super::{Folder, Settings};
+use super::Settings;
+use crate::failures::FailureLog;
+use crate::retained_accounts::SavedAccountProfile;
 
 pub struct SettingsStore {
     database: Database,
     pub(super) data: Settings,
+    // ! The defaults stand in for stored settings that could not be read: saving them would erase the stored folders, colours and notes.
+    unread: bool,
+    save_failures: FailureLog,
 }
 
 impl SettingsStore {
-    // ! A database that cannot be read is kept aside by `Database::open`, and the defaults are used for this run.
     pub fn load(database: Database) -> Self {
-        let data = database
-            .read("Read settings", read_settings)
-            .unwrap_or_default();
-        let mut store = Self { database, data };
+        let (data, unread) = match database.read("read_settings", read_settings) {
+            Ok(data) => (data, false),
+            Err(error) => {
+                logging::storage_error("load_settings", &error);
+                (Settings::default(), true)
+            }
+        };
+        let mut store = Self {
+            database,
+            data,
+            unread,
+            save_failures: FailureLog::default(),
+        };
+
         if !store.data.unreadable_account_notes.is_empty() {
             let notes = std::mem::take(&mut store.data.unreadable_account_notes);
             let exported = notes.len();
@@ -42,59 +59,62 @@ impl SettingsStore {
         &mut self.data
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        self.database
-            .transaction("Save settings", |transaction| {
-                write_settings(transaction, &self.data)
-            })
-            .map_err(|_| ErrorCode::SettingsSaveFailed.to_string())
+    pub fn save(&mut self) -> Result<(), ErrorCode> {
+        let saved = if self.unread {
+            Err(SteamError::config(ErrorCode::SettingsSaveFailed))
+        } else {
+            self.database
+                .transaction("save_settings", |transaction| {
+                    write_settings(transaction, &self.data)
+                })
+                .map_err(SteamError::from)
+        };
+        self.save_failures.record("save_settings", &saved);
+
+        saved.map_err(|_| ErrorCode::SettingsSaveFailed)
     }
 }
 
-fn read_text(connection: &Connection, key: &str) -> Option<String> {
+fn read_text(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     connection
         .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| {
             row.get(0)
         })
-        .ok()
-}
-
-pub(super) fn read_value<T: DeserializeOwned>(connection: &Connection, key: &str) -> Option<T> {
-    serde_json::from_str(&read_text(connection, key)?).ok()
+        .optional()
 }
 
 const NOTES_KEY: &str = "account_notes";
 const UNREADABLE_NOTES_KEY: &str = "account_notes_unreadable";
 
-// ! Notes cannot be rebuilt from Steam, so an unparsable value is kept verbatim, and every copy from an earlier run is read back too, so a second failure never drops the first.
-fn read_notes(connection: &Connection) -> (BTreeMap<String, String>, Vec<String>) {
-    let mut kept: Vec<String> = connection
-        .prepare("SELECT value FROM setting WHERE key LIKE ?1 ORDER BY key")
-        .and_then(|mut statement| {
-            statement
-                .query_map([format!("{UNREADABLE_NOTES_KEY}%")], |row| row.get(0))?
-                .collect()
-        })
-        .unwrap_or_default();
-    let Some(text) = read_text(connection, NOTES_KEY) else {
-        return (BTreeMap::new(), kept);
+// ! Notes cannot be rebuilt from Steam: an unparsable value
+// is kept as it is, with every copy from an earlier run.
+fn read_notes(
+    connection: &Connection,
+) -> rusqlite::Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut kept = connection
+        .prepare("SELECT value FROM setting WHERE key LIKE ?1 ORDER BY key")?
+        .query_map([format!("{UNREADABLE_NOTES_KEY}%")], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let Some(text) = read_text(connection, NOTES_KEY)? else {
+        return Ok((BTreeMap::new(), kept));
     };
-    match serde_json::from_str::<BTreeMap<String, String>>(&text) {
-        Ok(notes) => (notes, kept),
+
+    let notes = match serde_json::from_str(&text) {
+        Ok(notes) => notes,
         Err(error) => {
-            crate::logging::write(&format!(
+            logging::write(&format!(
                 "action=read_account_notes status=failed result=kept_aside category={:?} line={} column={}",
                 error.classify(),
                 error.line(),
                 error.column()
             ));
             kept.push(text);
-            (BTreeMap::new(), kept)
+            BTreeMap::new()
         }
-    }
+    };
+    Ok((notes, kept))
 }
 
-// ! Writes unreadable notes next to the database, readable by the owner only, so they can be recovered by hand.
 fn export_unreadable_notes(database_path: &Path, notes: Vec<String>) -> Vec<String> {
     let Some(directory) = database_path.parent().filter(|path| path.is_dir()) else {
         return notes;
@@ -110,7 +130,7 @@ fn export_unreadable_notes(database_path: &Path, notes: Vec<String>) -> Vec<Stri
             let path = directory.join(format!("account-notes-recovered-{stamp}-{index}.json"));
             match write_private(&path, &text) {
                 Ok(()) => {
-                    crate::logging::write(&format!(
+                    logging::write(&format!(
                         "action=export_account_notes status=ok file={}",
                         path.file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -119,7 +139,7 @@ fn export_unreadable_notes(database_path: &Path, notes: Vec<String>) -> Vec<Stri
                     None
                 }
                 Err(error) => {
-                    crate::logging::write(&format!(
+                    logging::write(&format!(
                         "action=export_account_notes status=failed error={error}"
                     ));
                     Some(text)
@@ -129,36 +149,18 @@ fn export_unreadable_notes(database_path: &Path, notes: Vec<String>) -> Vec<Stri
         .collect()
 }
 
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    steam_core::util::write_atomic(path, text, steam_core::util::WriteMode::Private(0o600))
-}
-
 pub(super) fn read_settings(connection: &Connection) -> rusqlite::Result<Settings> {
     let defaults = Settings::default();
-    let mut folders_statement =
-        connection.prepare("SELECT id, name, color, icon FROM folder ORDER BY position")?;
-    let folders = folders_statement
-        .query_map([], |row| {
-            Ok(Folder {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                color: row.get(2)?,
-                icon: row.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let pairs = |sql: &str| -> rusqlite::Result<BTreeMap<String, String>> {
-        connection
+    // ! Up to 2.4.0, the roots were stored with the prefix of `canonicalize` on Windows.
+    let roots = |sql: &str| -> rusqlite::Result<Vec<String>> {
+        let mut roots = connection
             .prepare(sql)?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect()
-    };
-    let names = |sql: &str| -> rusqlite::Result<Vec<String>> {
-        connection
-            .prepare(sql)?
-            .query_map([], |row| row.get(0))?
-            .collect()
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|root| Ok(without_verbatim_prefix(root?.into()).display().to_string()))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        roots.sort();
+        roots.dedup();
+        Ok(roots)
     };
 
     let guard_account_profiles = connection
@@ -169,7 +171,7 @@ pub(super) fn read_settings(connection: &Connection) -> rusqlite::Result<Setting
             let avatar: Option<String> = row.get(3)?;
             Ok((
                 row.get::<_, String>(0)?,
-                crate::retained_accounts::SavedAccountProfile {
+                SavedAccountProfile {
                     account_name: row.get(1)?,
                     persona_name: row.get(2)?,
                     avatar_path: avatar.map(PathBuf::from),
@@ -179,39 +181,37 @@ pub(super) fn read_settings(connection: &Connection) -> rusqlite::Result<Setting
         })?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
 
-    let (account_notes, unreadable_account_notes) = read_notes(connection);
+    let (account_notes, unreadable_account_notes) = read_notes(connection)?;
 
     Ok(Settings {
-        language: read_value(connection, "language").unwrap_or(defaults.language),
-        show_account_names: read_value(connection, "show_account_names")
+        language: read_setting(connection, "language")?.unwrap_or(defaults.language),
+        show_account_names: read_setting(connection, "show_account_names")?
             .unwrap_or(defaults.show_account_names),
-        show_steam_ids: read_value(connection, "show_steam_ids").unwrap_or(defaults.show_steam_ids),
-        show_installation_selector: read_value(connection, "show_installation_selector")
+        show_steam_ids: read_setting(connection, "show_steam_ids")?
+            .unwrap_or(defaults.show_steam_ids),
+        show_installation_selector: read_setting(connection, "show_installation_selector")?
             .unwrap_or(defaults.show_installation_selector),
-        tracking_enabled: read_value(connection, "tracking_enabled")
+        tracking_enabled: read_setting(connection, "tracking_enabled")?
             .unwrap_or(defaults.tracking_enabled),
-        close_to_tray: read_value(connection, "close_to_tray").unwrap_or(defaults.close_to_tray),
-        update_interval: read_value(connection, "update_interval")
+        close_to_tray: read_setting(connection, "close_to_tray")?.unwrap_or(defaults.close_to_tray),
+        update_interval: read_setting(connection, "update_interval")?
             .unwrap_or(defaults.update_interval),
-        search_scope: read_value(connection, "search_scope").unwrap_or(defaults.search_scope),
-        vault_lock_interval: read_value(connection, "vault_lock_interval")
+        search_scope: read_setting(connection, "search_scope")?.unwrap_or(defaults.search_scope),
+        vault_lock_interval: read_setting(connection, "vault_lock_interval")?
             .unwrap_or(defaults.vault_lock_interval),
-        last_update_check_at: read_value::<Option<u64>>(connection, "last_update_check_at")
+        last_update_check_at: read_setting::<Option<u64>>(connection, "last_update_check_at")?
             .flatten(),
-        hidden_installations: names(
+        hidden_installations: roots(
             "SELECT root FROM installation WHERE hidden = 1 ORDER BY root",
         )?,
-        custom_installations: names(
+        custom_installations: roots(
             "SELECT root FROM installation WHERE custom = 1 ORDER BY root",
         )?,
-        folders,
-        account_folders: pairs("SELECT steam_id, folder_id FROM account_folder")?,
-        account_colors: pairs("SELECT steam_id, color FROM account_color")?,
-        // ! Notes live in the key/value table so the schema version stays the same.
+        folders: Folders::read(connection)?,
         account_notes,
         unreadable_account_notes,
         guard_account_profiles,
-        vault_offer_dismissed: read_value(connection, "vault_offer_dismissed")
+        vault_offer_dismissed: read_setting(connection, "vault_offer_dismissed")?
             .unwrap_or(defaults.vault_offer_dismissed),
     })
 }
@@ -220,12 +220,9 @@ pub(super) fn write_settings(
     transaction: &Transaction<'_>,
     settings: &Settings,
 ) -> rusqlite::Result<()> {
+    // ! `setting` also holds keys of `steam_kit::storage`: only the ones written below are touched.
     transaction.execute_batch(
-        "DELETE FROM setting;
-         DELETE FROM folder;
-         DELETE FROM account_folder;
-         DELETE FROM account_color;
-         DELETE FROM installation;
+        "DELETE FROM installation;
          DELETE FROM retained_account;",
     )?;
 
@@ -261,6 +258,10 @@ pub(super) fn write_settings(
         &settings.vault_offer_dismissed,
     )?;
     put_setting(transaction, NOTES_KEY, &settings.account_notes)?;
+    transaction.execute(
+        "DELETE FROM setting WHERE key LIKE ?1",
+        [format!("{UNREADABLE_NOTES_KEY}%")],
+    )?;
     for (index, text) in settings.unreadable_account_notes.iter().enumerate() {
         transaction.execute(
             "INSERT INTO setting (key, value) VALUES (?1, ?2)",
@@ -268,30 +269,7 @@ pub(super) fn write_settings(
         )?;
     }
 
-    for (position, folder) in settings.folders.iter().enumerate() {
-        transaction.execute(
-            "INSERT INTO folder (id, position, name, color, icon) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (
-                &folder.id,
-                position as i64,
-                &folder.name,
-                &folder.color,
-                &folder.icon,
-            ),
-        )?;
-    }
-    for (steam_id, folder_id) in &settings.account_folders {
-        transaction.execute(
-            "INSERT INTO account_folder (steam_id, folder_id) VALUES (?1, ?2)",
-            (steam_id, folder_id),
-        )?;
-    }
-    for (steam_id, color) in &settings.account_colors {
-        transaction.execute(
-            "INSERT INTO account_color (steam_id, color) VALUES (?1, ?2)",
-            (steam_id, color),
-        )?;
-    }
+    settings.folders.write(transaction)?;
 
     let mut installations: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
     for root in &settings.hidden_installations {
@@ -323,19 +301,5 @@ pub(super) fn write_settings(
             ),
         )?;
     }
-    Ok(())
-}
-
-// ! Each preference is stored as its JSON text, so the enums keep their serde names.
-pub(super) fn put_setting<T: Serialize>(
-    transaction: &Transaction<'_>,
-    key: &str,
-    value: &T,
-) -> rusqlite::Result<()> {
-    let text = serde_json::to_string(value).unwrap_or_default();
-    transaction.execute(
-        "INSERT INTO setting (key, value) VALUES (?1, ?2)",
-        (key, text),
-    )?;
     Ok(())
 }

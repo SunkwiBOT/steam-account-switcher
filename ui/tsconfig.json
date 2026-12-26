@@ -1,24 +1,36 @@
 {
-  "extends": "@tsconfig/svelte/tsconfig.json",
   "compilerOptions": {
     "target": "ESNext",
-    "module": "ESNext",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "Preserve",
     "moduleResolution": "bundler",
-    "resolveJsonModule": true,
-    "allowJs": true,
-    "checkJs": false,
-    "isolatedModules": true,
     "moduleDetection": "force",
+    "jsx": "react-jsx",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
     "noEmit": true,
+    "skipLibCheck": true,
     "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true,
     "types": ["vite/client"],
     "paths": {
-      "$lib": ["./src/lib"],
-      "$lib/*": ["./src/lib/*"]
+      "$api/*": ["./src/shared/api/*"],
+      "$app/*": ["./src/app/*"],
+      "$bindings/*": ["./src/shared/bindings/*"],
+      "$components/*": ["./src/components/*"],
+      "$constants/*": ["./src/shared/constants/*"],
+      "$features/*": ["./src/features/*"],
+      "$i18n/*": ["./src/shared/i18n/*"],
+      "$layout/*": ["./src/layout/*"],
+      "$paraglide/*": ["./src/paraglide/*"],
+      "$utils/*": ["./src/shared/utils/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.svelte"]
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

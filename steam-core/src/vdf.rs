@@ -91,7 +91,6 @@ impl VdfObject {
         self.get_mut(key).and_then(VdfValue::as_object_mut)
     }
 
-    // ! Case-insensitive: overwriting keeps the existing key's spelling.
     pub fn insert(&mut self, key: &str, value: VdfValue) {
         match self.position(key) {
             Some(index) => self.entries[index].1 = value,
@@ -151,16 +150,6 @@ impl VdfObject {
     }
 }
 
-impl FromIterator<(String, VdfValue)> for VdfObject {
-    fn from_iter<T: IntoIterator<Item = (String, VdfValue)>>(iter: T) -> Self {
-        let mut object = VdfObject::new();
-        for (key, value) in iter {
-            object.insert(&key, value);
-        }
-        object
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VdfError {
     pub message: String,
@@ -208,7 +197,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>, VdfError> {
             continue;
         }
 
-        // ! Steam's own files use "//" comments.
         if current == b'/' && bytes.get(index + 1) == Some(&b'/') {
             match input[index..].find('\n') {
                 Some(offset) => index += offset + 1,
@@ -308,7 +296,8 @@ fn parse_object(tokens: &[Token], cursor: &mut usize, depth: usize) -> Result<Vd
             .get(*cursor)
             .ok_or_else(|| VdfError::at(*cursor, format!("missing value for key {key:?}")))?;
 
-        // ! Entries are appended raw, not through `insert`: the parser must keep duplicate or differently-cased sibling keys exactly as Steam wrote them, or the next dump silently drops them.
+        // ! Not through `insert`: duplicate or differently-cased keys must
+        // stay exactly as Steam wrote them, or the next dump drops them.
         match token {
             Token::OpenBrace => {
                 *cursor += 1;
@@ -328,7 +317,8 @@ fn parse_object(tokens: &[Token], cursor: &mut usize, depth: usize) -> Result<Vd
         }
     }
 
-    // ! Steam's files have no root brace, so only the top level may end at end of input; accepting an unclosed nested object would let the next write drop the lost accounts.
+    // ! Steam's files have no root brace. An unclosed nested object
+    // is refused, or the next write would drop the lost accounts.
     if depth > 0 {
         return Err(VdfError::at(*cursor, "unexpected end of input"));
     }
@@ -389,7 +379,7 @@ pub fn dump(object: &VdfObject) -> String {
     output
 }
 
-// ! Refuses to hand back text that would not read back to an identical structure: any shape the parser cannot represent exactly must not silently reach Steam's own files.
+// ! Text that would not read back the same must never reach Steam's own files.
 pub fn dump_verified(object: &VdfObject) -> Result<String, VdfError> {
     let text = dump(object);
     let reparsed = parse(&text)?;

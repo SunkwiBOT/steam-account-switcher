@@ -1,10 +1,10 @@
 use super::{ProcessFacts, DISCOVERY_READ_SIZE, LOG_HEAD_SIZE};
 use crate::error::{Result, SteamError};
-use crate::util::local_wall_clock_to_unix;
-use std::collections::BTreeMap;
+use crate::local_time::local_wall_clock_to_unix;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use steam_kit::util::local_offset_at;
 use time::PrimitiveDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,6 @@ pub struct GameProcessEvent {
     pub timestamp: f64,
     pub app_id: String,
     pub pid: Option<u32>,
-    pub command: String,
     pub exit_code: Option<i32>,
 }
 
@@ -34,16 +33,12 @@ pub fn parse_gameprocess_line(line: &str) -> Option<GameProcessEvent> {
     if let Some(after) = body.strip_prefix("AppID ") {
         let (app_id, after) = take_number(after)?;
         if let Some(after) = after.strip_prefix(" adding PID ") {
-            let (pid, after) = take_number(after)?;
-            let command = after
-                .strip_prefix(" as a tracked process ")
-                .unwrap_or_default();
+            let (pid, _) = take_number(after)?;
             return Some(GameProcessEvent {
                 kind: EventKind::Start,
                 timestamp,
                 app_id: app_id.to_string(),
                 pid: pid.parse().ok(),
-                command: command.to_string(),
                 exit_code: None,
             });
         }
@@ -54,7 +49,6 @@ pub fn parse_gameprocess_line(line: &str) -> Option<GameProcessEvent> {
                 timestamp,
                 app_id: app_id.to_string(),
                 pid: pid.parse().ok(),
-                command: String::new(),
                 exit_code: parse_exit_code(after),
             });
         }
@@ -68,7 +62,6 @@ pub fn parse_gameprocess_line(line: &str) -> Option<GameProcessEvent> {
                 timestamp,
                 app_id: app_id.to_string(),
                 pid: None,
-                command: String::new(),
                 exit_code: None,
             });
         }
@@ -82,46 +75,62 @@ pub(super) fn probe_event_process(
     probe: &dyn Fn(u32) -> ProcessFacts,
 ) -> ProcessFacts {
     let Some(pid) = event.pid else {
-        return ProcessFacts {
-            running: false,
-            start_time: None,
-        };
+        return ProcessFacts::default();
     };
 
     let facts = probe(pid);
-    if !facts.running {
-        return facts;
-    }
-
+    let known = [facts.start_time, facts.start_time_now];
     // ! A live process whose start time is far from the launch event is a reused pid, not this session's game.
-    match facts.start_time {
-        Some(created_at) if (created_at - event.timestamp).abs() > 180.0 => ProcessFacts {
-            running: false,
-            start_time: facts.start_time,
-        },
-        _ => facts,
+    let reused = facts.start_time.is_some()
+        && !known
+            .into_iter()
+            .flatten()
+            .any(|created_at| is_launch_time(created_at, event.timestamp));
+
+    ProcessFacts {
+        running: facts.running && !reused,
+        ..facts
     }
 }
 
-pub(super) fn recent_game_events(log_path: &Path) -> Result<Vec<GameProcessEvent>> {
+// ! The log has no zone: in the hour repeated when daylight
+// saving time ends, its time can stand for either pass.
+fn is_launch_time(created_at: f64, logged_at: f64) -> bool {
+    const TOLERANCE: f64 = 180.0;
+
+    let on_local_clock =
+        |timestamp: f64| timestamp + f64::from(local_offset_at(timestamp as i64).whole_seconds());
+
+    (created_at - logged_at).abs() <= TOLERANCE
+        || (on_local_clock(created_at) - on_local_clock(logged_at)).abs() <= TOLERANCE
+}
+
+pub(super) fn recent_game_events(
+    log_path: &Path,
+    until: Option<u64>,
+) -> Result<Vec<GameProcessEvent>> {
+    const STEP: &str = "read_game_log";
+
     let mut handle = match File::open(log_path) {
         Ok(handle) => handle,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(SteamError::io("Read running Steam games", error)),
+        Err(error) => return Err(SteamError::io(STEP, error)),
     };
     let metadata = handle
         .metadata()
-        .map_err(|error| SteamError::io("Read running Steam games", error))?;
-    let offset = metadata.len().saturating_sub(DISCOVERY_READ_SIZE);
+        .map_err(|error| SteamError::io(STEP, error))?;
+    let end = until.unwrap_or(metadata.len());
+    let offset = end.saturating_sub(DISCOVERY_READ_SIZE);
     handle
         .seek(SeekFrom::Start(offset))
-        .map_err(|error| SteamError::io("Read running Steam games", error))?;
+        .map_err(|error| SteamError::io(STEP, error))?;
     let mut data = Vec::new();
     handle
-        .take(DISCOVERY_READ_SIZE)
+        .take(end - offset)
         .read_to_end(&mut data)
-        .map_err(|error| SteamError::io("Read running Steam games", error))?;
-    // ! The window can start inside a multi-byte character; that partial line is skipped below, so lossy decoding never costs the whole file.
+        .map_err(|error| SteamError::io(STEP, error))?;
+    // ! The window can start inside a multi-byte character:
+    // lossy decoding only costs that partial line.
     let text = String::from_utf8_lossy(&data);
     let mut events = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -137,27 +146,29 @@ pub(super) fn recent_game_events(log_path: &Path) -> Result<Vec<GameProcessEvent
     Ok(events)
 }
 
-// ! Read-only check independent of playtime tracking.
+// ! One game often has several: the launcher Steam starts, then the game itself.
+pub(super) fn tracked_processes(events: Vec<GameProcessEvent>) -> Vec<GameProcessEvent> {
+    let mut tracked: Vec<GameProcessEvent> = Vec::new();
+    for event in events {
+        match event.kind {
+            EventKind::Start | EventKind::End => {
+                tracked.retain(|known| known.app_id != event.app_id || known.pid != event.pid);
+                if event.kind == EventKind::Start {
+                    tracked.push(event);
+                }
+            }
+            EventKind::Remove => tracked.retain(|known| known.app_id != event.app_id),
+        }
+    }
+    tracked
+}
+
 pub fn running_game_events(
     log_path: &Path,
     probe: &dyn Fn(u32) -> ProcessFacts,
 ) -> Result<Vec<GameProcessEvent>> {
-    let mut candidates = BTreeMap::new();
-    for event in recent_game_events(log_path)? {
-        match event.kind {
-            EventKind::Start => {
-                candidates.insert((event.app_id.clone(), event.pid), event);
-            }
-            EventKind::End => {
-                candidates.remove(&(event.app_id, event.pid));
-            }
-            EventKind::Remove => {
-                candidates.retain(|(app_id, _), _| app_id != &event.app_id);
-            }
-        }
-    }
-    Ok(candidates
-        .into_values()
+    Ok(tracked_processes(recent_game_events(log_path, None)?)
+        .into_iter()
         .filter(|event| probe_event_process(event, probe).running)
         .collect())
 }

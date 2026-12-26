@@ -2,7 +2,8 @@
 """Keeps the project version in sync across the files that declare it.
 
     python3 .github/bump-version.py --current          # version the project declares
-    python3 .github/bump-version.py --check-next 0.4.2 # may it follow the last release?
+    python3 .github/bump-version.py --check-next 0.4.2 # may it be the next release?
+    python3 .github/bump-version.py --check-kit        # do the locks name a published steam-kit?
     python3 .github/bump-version.py 0.4.2              # write it everywhere
 
 The release workflow passes the version typed when it is started by hand.
@@ -14,6 +15,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -23,6 +25,7 @@ CARGO_LOCK = APP_DIR / "Cargo.lock"
 PACKAGE_JSON = APP_DIR / "package.json"
 PACKAGE_LOCK = APP_DIR / "package-lock.json"
 PACKAGES = ("steam-account-switcher", "steam-core")
+KIT_PACKAGE = "@sunkwi/steam-kit"
 
 
 def current_version() -> str:
@@ -30,7 +33,6 @@ def current_version() -> str:
 
 
 def released_versions() -> list[str]:
-    """Published versions, newest first."""
     try:
         output = subprocess.run(
             ["git", "tag", "--list", "v*", "--sort=-v:refname"],
@@ -44,8 +46,8 @@ def released_versions() -> list[str]:
     return [line.strip().removeprefix("v") for line in output.splitlines() if line.strip()]
 
 
+# ! A mistyped version would be published for good: only the natural follower of the last one passes.
 def check_next(candidate: str) -> str | None:
-    """Refuses anything that is not the natural follower of the last release."""
     if not re.fullmatch(r"\d+\.\d+\.\d+", candidate):
         raise SystemExit(f"invalid version: {candidate!r} (expected X.Y.Z)")
 
@@ -70,15 +72,40 @@ def check_next(candidate: str) -> str | None:
     return released[0]
 
 
+# ! A steam-kit that only exists on the machine that wrote the locks could not be built by anybody else.
+def check_kit() -> None:
+    dependency = tomllib.loads(WORKSPACE_CARGO.read_text(encoding="utf-8"))["workspace"][
+        "dependencies"
+    ]["steam-kit"]
+    revision = dependency.get("rev", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise SystemExit("Cargo.toml: steam-kit needs `rev`, the full commit it is built from")
+
+    expected = f"git+{dependency['git']}?rev={revision}#{revision}"
+    sources = [
+        package.get("source")
+        for package in tomllib.loads(CARGO_LOCK.read_text(encoding="utf-8"))["package"]
+        if package["name"] == "steam-kit"
+    ]
+    if sources != [expected]:
+        raise SystemExit("Cargo.lock: steam-kit does not come from the commit Cargo.toml names")
+
+    wanted = json.loads(PACKAGE_JSON.read_text(encoding="utf-8"))["dependencies"][KIT_PACKAGE]
+    locked = json.loads(PACKAGE_LOCK.read_text(encoding="utf-8"))["packages"].get(
+        f"node_modules/{KIT_PACKAGE}", {}
+    )
+    published = locked.get("resolved", "").startswith("https://registry.npmjs.org/")
+    if locked.get("version") != wanted or not published or "integrity" not in locked:
+        raise SystemExit(f"package-lock.json: {KIT_PACKAGE} {wanted} does not come from npm")
+
+
 def write_version(version: str) -> list[str]:
-    """Rewrites every version declaration, returning the files that changed."""
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise SystemExit(f"invalid version: {version!r} (expected X.Y.Z)")
 
     changed: list[str] = []
 
-    # ! Rewrite only the version line: re-serialising the whole file would
-    # reflow the hand written formatting for nothing.
+    # ! Only the version line: re-serialising the file would reflow its formatting.
     conf_text = TAURI_CONF.read_text(encoding="utf-8")
     updated_conf, count = re.subn(
         r'^(\s*"version":\s*)"[^"]*"',
@@ -115,8 +142,6 @@ def write_version(version: str) -> list[str]:
         CARGO_LOCK.write_text(updated_lock, encoding="utf-8")
         changed.append(str(CARGO_LOCK.relative_to(APP_DIR)))
 
-    # ! The interface package follows the same version, so tooling that reads it
-    # (npm, editors) never shows a version the build does not have.
     package_text = PACKAGE_JSON.read_text(encoding="utf-8")
     updated_package, count = re.subn(
         r'^(\s*"version":\s*)"[^"]*"',
@@ -156,8 +181,12 @@ def main() -> int:
     if args == ["--current"]:
         print(current_version())
         return 0
+    if args == ["--check-kit"]:
+        check_kit()
+        return 0
     if len(args) == 2 and args[0] == "--check-next":
         previous = check_next(args[1])
+        check_kit()
         print(
             f"v{args[1]} follows v{previous}" if previous else f"v{args[1]} is the first release"
         )

@@ -8,37 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+steam-kit = { workspace = true, features = ["core"] }
 serde = { workspace = true }
 ts-rs = { workspace = true }
-serde_json = { workspace = true }
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 time = { version = "0.3", default-features = false, features = ["local-offset", "formatting", "parsing", "macros"] }
-
-# ! The steamguard library crate is MIT/Apache-2.0; only the CLI next to it is
-# GPL, so it can be linked from this MIT project.
-steamguard = "0.18"
-reqwest = { version = "0.12", default-features = false, features = [
-	"blocking",
-	"json",
-	"cookies",
-	"gzip",
-	"rustls-tls",
-] }
-base64 = "0.22"
-aes-gcm = "0.10"
-argon2 = "0.5"
-# ! Legacy Steam Desktop Authenticator maFiles are AES-256-CBC with a
-# PBKDF2-HMAC-SHA1 key, so importing them needs those primitives too.
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-sha1 = "0.10"
-pbkdf2 = "0.12"
-thiserror = "2"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-zeroize = { workspace = true }
-anyhow = "1"
-protobuf = "3.7"
-rusqlite = { workspace = true }
+crc32fast = "1.5"
+sha1 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52"
+winreg = "0.56"

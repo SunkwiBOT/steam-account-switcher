@@ -1,16 +1,22 @@
 name: release
-run-name: release v${{ inputs.version }}
+run-name: ${{ inputs.dry_run && 'release (dry run)' || format('release v{0}', inputs.version) }}
 
-# ! Starting it by hand publishes the version typed in the input: the workflow
-# writes it into the project, tags it, then builds and signs the Linux and
-# Windows bundles and creates the GitHub release the application updates from.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to publish, without the leading v (for example 0.2.0)"
-        required: true
+        description: "Version to publish, without the leading v (for example 0.2.0); not used by a dry run"
+        required: false
         type: string
+      notes:
+        description: 'Release notes in Markdown (## Features, ## Changes, ## Fixes…); several lines: gh workflow run release.yml -f notes="$(cat notes.md)"; not used by a dry run'
+        required: false
+        type: string
+      dry_run:
+        description: "Build and sign every file of this branch without publishing anything"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release
@@ -28,28 +34,59 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.check.outputs.version }}
+      ref: ${{ steps.check.outputs.ref }}
       tagged: ${{ steps.tag.outputs.tagged }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check the notes
+        if: ${{ !inputs.dry_run }}
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          if [ -z "${RELEASE_NOTES//[[:space:]]/}" ]; then
+            echo "::error::a release needs its notes"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # ! Tags tell whether the requested version is already published.
           fetch-depth: 0
 
+      # ! A branch that lacks commits of the default one would ship without them.
+      - name: Check the branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! git merge-base --is-ancestor "origin/$DEFAULT_BRANCH" HEAD; then
+            echo "::error::$GITHUB_REF_NAME lacks commits of $DEFAULT_BRANCH: merge them first"
+            exit 1
+          fi
+
       - name: Check the version
         id: check
         env:
+          DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          python3 .github/bump-version.py --check-next "$RELEASE_VERSION"
-          echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 .github/bump-version.py --check-kit
+            echo "version=$(python3 .github/bump-version.py --current)" >> "$GITHUB_OUTPUT"
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/bump-version.py --check-next "$RELEASE_VERSION"
+            echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "ref=v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Write it into the project
+        if: ${{ !inputs.dry_run }}
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: python3 .github/bump-version.py "$RELEASE_VERSION"
 
       - name: Tag the release
         id: tag
+        if: ${{ !inputs.dry_run }}
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
@@ -64,171 +101,343 @@ jobs:
           fi
 
           git tag -a "$version" -m "$version - Steam Account Switcher"
-          # ! Only the tag is pushed: the release commit stays off `main`, so
-          # the branch keeps exactly the history written by hand.
+          # ! Only the tag: `main` takes the version once the release
+          # is public, so a failed build leaves nothing behind.
           git push origin "refs/tags/$version"
           echo "tagged=true" >> "$GITHUB_OUTPUT"
 
-  publish:
+  # ! No job restores a cache: nothing another run wrote may reach the files that get signed.
+  # Clippy runs on every system, as a warning only one of them gives must block
+  # too. macOS does so in its `build` job: GitHub often has no second Mac free.
+  checks:
+    name: Checks (${{ matrix.name }})
     needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-22.04
-            args: --bundles appimage,rpm,deb -- --locked
-          - platform: windows-latest
-            args: --bundles nsis -- --locked
+          - name: Linux
+            platform: ubuntu-22.04
+          - name: Windows
+            platform: windows-latest
     runs-on: ${{ matrix.platform }}
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ needs.version.outputs.version }}
+          ref: ${{ needs.version.outputs.ref }}
+          persist-credentials: false
 
       - name: Install WebKitGTK and packaging tools
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev patchelf rpm file
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # ! Without a name, it installs what `rust-toolchain.toml` pins.
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
-      - name: Install the interface dependencies
-        run: npm ci
-
-      # ! The Paraglide message modules are generated and git-ignored, so a fresh
-      # checkout has none until the interface is built once.
-      - name: Generate the interface messages
-        run: npm run build
-
-      - name: Check the interface
-        run: npm run verify
-
-      - name: Audit the npm dependencies
-        run: npm audit --omit=dev --audit-level=high
-
-      - name: Check Rust
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-        with:
-          tool: cargo-audit
-
-      - name: Audit Rust dependencies
-        run: cargo audit
-
-      - name: Build, sign and publish
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NO_STRIP: "true"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: v${{ needs.version.outputs.version }}
-          releaseName: "v${{ needs.version.outputs.version }} - Steam Account Switcher"
-          releaseBody: "Download the installer for your system. Existing installations update themselves from the in-app button."
-          releaseDraft: true
-          prerelease: false
-          uploadUpdaterJson: true
-          # ! latest.json already carries every signature: the .sig files are not published.
-          uploadUpdaterSignatures: false
-          args: ${{ matrix.args }}
-
-      - name: Attach the portable Windows executable
-        if: matrix.platform == 'windows-latest'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cp target/release/accountswitcher.exe SteamAccountSwitcher-portable.exe
-          gh release upload "v${{ needs.version.outputs.version }}" SteamAccountSwitcher-portable.exe --clobber
-
-  finalize:
-    needs: [version, publish]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: v${{ needs.version.outputs.version }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 24
-      # ! The job holding the updater signing key is the one place in this workflow
-      # that ran an unpinned `npx --yes`: it now runs the exact version this release
-      # was checked out at, already resolved and locked by `npm ci`.
       - name: Install the interface dependencies
         run: npm ci --ignore-scripts
 
-      # ! tauri-action points latest.json at API URLs limited to 60 requests an hour per IP, and
-      # the NSIS-only manifest has no entry a portable Windows copy could self-update from: both
-      # are fixed here, before the release goes public.
-      - name: Point latest.json at the public downloads and sign the portable copy
+      - name: Build the interface
+        run: npm run build
+
+      # ! Development packages included: the interface is bundled from them.
+      - name: Audit the npm dependencies
+        if: runner.os == 'Linux'
+        run: npm audit --audit-level=high
+
+      - name: Check the Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Check Rust
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-audit
+
+      - name: Audit the Rust dependencies
+        if: runner.os == 'Linux'
+        run: cargo audit
+
+  # ! No build writes to the repository: `finalize` publishes once it has every file.
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Linux x64 (AppImage, deb, rpm)"
+            platform: ubuntu-22.04
+            args: --bundles appimage,rpm,deb -- --locked
+            bundles: target/release/bundle
+            system: linux_x64
+            endings: .AppImage .deb .rpm
+          - name: "Windows x64 (installer, portable)"
+            platform: windows-latest
+            args: --bundles nsis -- --locked
+            bundles: target/release/bundle
+            system: windows_x64
+            endings: -setup.exe
+          - name: "macOS (dmg, app)"
+            platform: macos-latest
+            # ! The updater on macOS installs the signed `.app.tar.gz` that only the
+            # `app` bundle produces; the DMG is for the first install.
+            args: --bundles app,dmg --target universal-apple-darwin -- --locked
+            bundles: target/universal-apple-darwin/release/bundle
+            system: macos_universal
+            endings: .dmg .app.tar.gz
+    runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+          persist-credentials: false
+
+      - name: Install WebKitGTK and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf rpm file
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Install the macOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install the interface dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Check Rust
+        if: runner.os == 'macOS'
+        run: |
+          npm run build
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # ! `tauri build` makes the updater files only with a key: this one signs nothing that ships.
+      - name: Make a throwaway key
+        shell: bash
+        run: npx --no-install tauri signer generate --ci -p throwaway -w "$RUNNER_TEMP/throwaway.key"
+
+      # ! Without a tag or release to upload to, the action only builds.
+      - name: Build
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: "true"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ runner.temp }}/throwaway.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: throwaway
+        with:
+          args: ${{ matrix.args }}
+
+      # ! No version in the names: the README links to `releases/latest/download/<name>`.
+      - name: Name the files like the release assets
+        shell: bash
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+          ENDINGS: ${{ matrix.endings }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          mkdir release
+          for ending in $ENDINGS; do
+            cp "$(find "$BUNDLES" -maxdepth 2 -type f -name "*$ending")" "release/steam-account-switcher_$SYSTEM$ending"
+          done
+
+      - name: Add the portable Windows executable
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cp target/release/accountswitcher.exe release/steam-account-switcher_windows_x64_portable.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.system }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  finalize:
+    needs: [version, checks, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # ! This job holds the signing key: it runs the CLI the lockfile pins, never the latest one.
+      - name: Install the interface dependencies
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: files
+
+      # ! Each entry points at the public download: the API
+      # URLs are limited to 60 requests an hour per IP.
+      - name: Sign the files and write latest.json
+        env:
           GH_REPO: ${{ github.repository }}
+          RELEASE_NOTES: ${{ inputs.notes }}
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          tag="v$RELEASE_VERSION"
-          base="https://github.com/$GH_REPO/releases/download/$tag"
-          gh release download "$tag" --pattern latest.json --pattern SteamAccountSwitcher-portable.exe --dir draft
-          gh release view "$tag" --json assets \
-            --jq '[.assets[] | {key: (.apiUrl | split("/") | last), value: .name}] | from_entries' \
-            > draft/names.json
-          jq --slurpfile names draft/names.json --arg base "$base/" \
-            '.platforms |= map_values(.url = ($base + ($names[0][.url | split("/") | last] // error("no asset for " + .url))))' \
-            draft/latest.json > draft/rewritten.json
+          base="https://github.com/$GH_REPO/releases/download/v$RELEASE_VERSION"
+          macos="steam-account-switcher_macos_universal.app.tar.gz"
+          portable="steam-account-switcher_windows_x64_portable.exe"
+          # ! The portable key is the one steam-kit (`desktop/updates.rs`) asks for.
+          entries="
+            linux-x86_64=steam-account-switcher_linux_x64.AppImage
+            linux-x86_64-appimage=steam-account-switcher_linux_x64.AppImage
+            linux-x86_64-deb=steam-account-switcher_linux_x64.deb
+            linux-x86_64-rpm=steam-account-switcher_linux_x64.rpm
+            windows-x86_64=steam-account-switcher_windows_x64-setup.exe
+            windows-x86_64-nsis=steam-account-switcher_windows_x64-setup.exe
+            windows-x86_64-portable=$portable
+            darwin-aarch64=$macos
+            darwin-aarch64-app=$macos
+            darwin-x86_64=$macos
+            darwin-x86_64-app=$macos
+            darwin-universal=$macos
+            darwin-universal-app=$macos
+          "
 
-          # ! The portable copy ships no Tauri bundle the CLI signs on its own during `publish`:
-          # it is signed here instead, against the same version, so the app can verify it like
-          # every other platform. `--app-version` is what `requireSignedVersion` checks against.
-          npx --no-install tauri signer sign --app-version "$RELEASE_VERSION" draft/SteamAccountSwitcher-portable.exe
-          jq --arg url "$base/SteamAccountSwitcher-portable.exe" \
-            --arg signature "$(cat draft/SteamAccountSwitcher-portable.exe.sig)" \
-            '.platforms["windows-x86_64-portable"] = {url: $url, signature: $signature}' \
-            draft/rewritten.json > latest.json
+          # ! `--app-version` is what `requireSignedVersion` checks against.
+          for asset in $(sed -n 's/^[^=]*=//p' <<< "$entries" | sort -u); do
+            [ -s "files/$asset" ] || { echo "::error::no build made $asset"; exit 1; }
+            npx --no-install tauri signer sign --app-version "$RELEASE_VERSION" "files/$asset"
+          done
 
-          # ! The two builds rewrite latest.json in turn: one finishing at the same time as the
-          # other can drop its system.
-          jq -e '.platforms | has("linux-x86_64") and has("windows-x86_64") and has("windows-x86_64-portable")' latest.json > /dev/null \
-            || { echo "::error::latest.json lacks a platform: $(jq -c '.platforms | keys' latest.json)"; exit 1; }
-          gh release upload "$tag" latest.json --clobber
+          platforms='{}'
+          for entry in $entries; do
+            key="${entry%%=*}"
+            asset="${entry#*=}"
+            platforms="$(jq --arg key "$key" --arg url "$base/$asset" --rawfile signature "files/$asset.sig" \
+              '.[$key] = {url: $url, signature: $signature}' <<< "$platforms")"
+          done
 
-      - name: Publish the complete release
+          jq -n --arg version "$RELEASE_VERSION" \
+            --arg notes "$RELEASE_NOTES" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson platforms "$platforms" \
+            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: $platforms}' > files/latest.json
+
+      - name: List the files of the release and their checksums
+        run: |
+          rm files/*.sig
+          sums="$(cd files && sha256sum -- *)"
+          echo "$sums" > files/SHA256SUMS
+          {
+            echo "### Files of the release"
+            echo
+            for file in files/*; do echo "- \`${file#files/}\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: latest.json
+          path: files/latest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the files into a draft release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "v$RELEASE_VERSION" files/* --draft --verify-tag \
+            --title "v$RELEASE_VERSION - Steam Account Switcher" --notes-file - <<< "$RELEASE_NOTES"
+
+      # ! A published attestation cannot be taken back: the uploads, which fail more often, come first.
+      - name: State where the files come from
+        if: ${{ !inputs.dry_run }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: files/*
+
+      - name: Publish the release
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: gh release edit "v$RELEASE_VERSION" --draft=false
 
-  # ! A failed build must not burn its version number: the tag and the draft release
-  # are removed so the same version can be published again after the fix.
-  # ! After a failed run, start a NEW run for the same version: "Re-run failed
-  # jobs" reuses the first attempt's outputs, but the tag it checks out was
-  # withdrawn below, so every publish job fails at checkout.
+  # ! Without it, a build from source would be offered an "update" to code it already contains.
+  # The release is public by then: a push that fails leaves a warning, not a failed run.
+  sync-main:
+    needs: [version, finalize]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Bring the default branch to the release
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          version="v$RELEASE_VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          for _ in 1 2 3; do
+            if git fetch origin "$DEFAULT_BRANCH" \
+              && git reset --hard FETCH_HEAD \
+              && git merge --ff -m "chore(release): merge $version" "$version" \
+              && git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"; then
+              exit 0
+            fi
+          done
+
+          echo "::warning::$version is published, but $DEFAULT_BRANCH does not contain it: merge the tag and push it by hand"
+
+  # ! The same version can then be published again, by a NEW run:
+  # "Re-run failed jobs" checks out the tag withdrawn below.
   withdraw:
-    needs: [version, publish, finalize]
-    # ! Only a run that created its own tag may remove it: a refused version must
-    # never delete the release already published under that number.
-    if: failure() && needs.version.outputs.tagged == 'true'
+    needs: [version, checks, build, finalize]
+    # ! Only the run that created the tag may remove it, never one whose version was refused.
+    # `always()`: `failure()` and `cancelled()` are both false when GitHub itself cancels a job.
+    if: always() && needs.version.outputs.tagged == 'true' && needs.finalize.result != 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -239,5 +448,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
+          draft="$(gh release view "v$RELEASE_VERSION" --json isDraft --jq .isDraft 2>/dev/null || echo missing)"
+          if [ "$draft" = "false" ]; then
+            echo "v$RELEASE_VERSION is already published: nothing to withdraw"
+            exit 0
+          fi
           gh release delete "v$RELEASE_VERSION" --yes --cleanup-tag || true
           gh api -X DELETE "repos/$GH_REPO/git/refs/tags/v$RELEASE_VERSION" || true
+
+          left="$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/v$RELEASE_VERSION")"
+          if [ -n "$left" ]; then
+            echo "::error::the tag v$RELEASE_VERSION is still there: delete it by hand before the next run"
+            exit 1
+          fi

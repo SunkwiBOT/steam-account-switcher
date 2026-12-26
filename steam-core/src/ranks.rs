@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[ts(repr(enum = name))]
 pub enum RankKind {
     Tiered,
     Rating,
@@ -10,7 +11,6 @@ pub enum RankKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankEntry {
     pub value: String,
-    // ! Icon file stem inside the template folder ("diamond"), empty when the ladder has no artwork for that tier.
     pub family: String,
 }
 
@@ -28,6 +28,9 @@ pub const DEFAULT_TEMPLATE: &str = "marvel-rivals";
 pub const MAX_PREMIER_RATING: u32 = 50_000;
 
 pub const UNRANKED: &str = "Unranked";
+
+// ! Saved by earlier versions: template, former value, current one.
+const RENAMED: [(&str, &str, &str); 1] = [(DEFAULT_TEMPLATE, "Top 500", "One Above All")];
 
 fn marvel_ranks() -> Vec<RankEntry> {
     let mut ranks = vec![unranked()];
@@ -48,7 +51,7 @@ fn marvel_ranks() -> Vec<RankEntry> {
         }
     }
     ranks.push(entry("Eternity", "eternity"));
-    ranks.push(entry("Top 500", "one-above-all"));
+    ranks.push(entry("One Above All", "one-above-all"));
     ranks
 }
 
@@ -61,7 +64,9 @@ fn overwatch_ranks() -> Vec<RankEntry> {
         "Platinum",
         "Emerald",
         "Diamond",
+        "Master",
         "Grandmaster",
+        "Champion",
     ] {
         for division in [5, 4, 3, 2, 1] {
             ranks.push(entry(
@@ -156,20 +161,23 @@ pub fn template(id: &str) -> Option<&'static RankTemplate> {
 }
 
 pub fn normalize(template_id: &str, value: &str) -> String {
-    let resolved = collapse(value);
-
     let Some(template) = template(template_id) else {
         return UNRANKED.to_string();
     };
+    let collapsed = collapse(value);
+    let resolved = RENAMED
+        .iter()
+        .find(|(id, former, _)| *id == template_id && former.eq_ignore_ascii_case(&collapsed))
+        .map_or(collapsed.as_str(), |(_, _, current)| current);
 
     match template.kind {
         RankKind::Tiered => template
             .ranks
             .iter()
-            .find(|entry| entry.value.eq_ignore_ascii_case(&resolved))
+            .find(|entry| entry.value.eq_ignore_ascii_case(resolved))
             .map(|entry| entry.value.clone())
             .unwrap_or_else(|| UNRANKED.to_string()),
-        RankKind::Rating => match rating(&resolved) {
+        RankKind::Rating => match rating(resolved) {
             Some(rating) => rating.to_string(),
             None => UNRANKED.to_string(),
         },
@@ -188,15 +196,9 @@ pub fn family(template_id: &str, value: &str) -> String {
         .unwrap_or_default()
 }
 
+// ! Not the digits of any text: the ranks of the other games end with one too.
 pub fn rating(value: &str) -> Option<u32> {
-    let digits: String = value
-        .chars()
-        .filter(|character| character.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits
+    value
         .parse::<u32>()
         .ok()
         .map(|number| number.min(MAX_PREMIER_RATING))

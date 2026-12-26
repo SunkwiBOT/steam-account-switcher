@@ -19,7 +19,7 @@ pub fn steam_path() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-// ! `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`, used as a fallback when the per-user key is missing (fresh machine, different OS user).
+// ! For when the per-user key is missing: fresh machine, or another user of the system.
 pub fn steam_install_path() -> Option<PathBuf> {
     let key = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
@@ -41,7 +41,8 @@ pub fn read_auto_login() -> Option<String> {
     key.get_value::<String, _>("AutoLoginUser").ok()
 }
 
-// ! Steam writes its own PID here only once actually up, unlike the launcher process (named `steam.exe` from the instant it is spawned).
+// ! Steam writes its PID here only once it is up, unlike the
+// launcher, a `steam.exe` from the instant it is spawned.
 pub fn active_process_pid() -> Option<u32> {
     let key = current_user_key()
         .ok()?

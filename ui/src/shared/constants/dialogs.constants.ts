@@ -1,0 +1,5 @@
+export enum DialogId {
+  ACCOUNT_DETAILS = 'ACCOUNT_DETAILS',
+  REPORT = 'REPORT',
+  STEAM_CLOSING = 'STEAM_CLOSING',
+}

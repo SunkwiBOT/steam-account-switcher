@@ -2,13 +2,14 @@ use super::model::{
     AccountState, EndReason, GameState, LogCursor, PlaytimeState, SessionRecord, TrackingMode,
 };
 use crate::error::Result;
-use crate::storage::Database;
-use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
+use steam_kit::logging;
+use steam_kit::storage::rusqlite::{self, params, Connection, OptionalExtension};
+use steam_kit::storage::Database;
 
 pub fn recorded_account_count(database: &Database, installation: &str) -> Option<usize> {
     database
-        .read("Count playtime accounts", |connection| {
+        .read("count_playtime_accounts", |connection| {
             connection.query_row(
                 "SELECT COUNT(*) FROM playtime_account WHERE installation = ?1",
                 [installation],
@@ -19,10 +20,9 @@ pub fn recorded_account_count(database: &Database, installation: &str) -> Option
         .map(|count| count as usize)
 }
 
-// ! Includes installations that are no longer detected.
 pub fn stored_installations(database: &Database) -> Vec<String> {
     database
-        .read("List playtime installations", |connection| {
+        .read("list_playtime_installations", |connection| {
             let mut statement = connection
                 .prepare("SELECT installation FROM playtime_meta ORDER BY installation")?;
             let keys = statement
@@ -33,20 +33,14 @@ pub fn stored_installations(database: &Database) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ! `None` erases every installation.
-pub fn clear_stored_history(database: &Database, installation: Option<&str>) -> Result<()> {
-    database.transaction("Clear playtime history", |transaction| {
+pub fn clear_stored_history(database: &Database) -> Result<()> {
+    database.transaction("clear_playtime", |transaction| {
         for table in PLAYTIME_TABLES {
-            match installation {
-                Some(key) => transaction.execute(
-                    &format!("DELETE FROM {table} WHERE installation = ?1"),
-                    [key],
-                )?,
-                None => transaction.execute(&format!("DELETE FROM {table}"), [])?,
-            };
+            transaction.execute(&format!("DELETE FROM {table}"), [])?;
         }
         Ok(())
-    })
+    })?;
+    Ok(())
 }
 
 pub(super) const PLAYTIME_TABLES: [&str; 5] = [
@@ -61,7 +55,21 @@ pub(super) const SESSION_COLUMNS: &str =
     "slot, session_id, account_id, account_name, persona_name, app_id, \
     game_name, root_pid, process_create_time, launch_timestamp, detected_at, started_at, \
     tracked_started_at, last_seen_at, ended_at, duration_seconds, tracking_mode, end_reason, \
-    exit_code, launch_command";
+    exit_code";
+
+// ! Up to 2.4.0 it was recorded whole: a game can be given a token there.
+fn forget_launch_commands(database: &Database) {
+    let forgotten = database.transaction("forget_launch_commands", |transaction| {
+        transaction.execute(
+            "UPDATE playtime_session SET launch_command = '' WHERE launch_command <> ''",
+            [],
+        )
+    });
+
+    if let Err(error) = forgotten {
+        logging::storage_error("load_playtime", &error);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveScope {
@@ -69,7 +77,8 @@ pub(super) enum SaveScope {
     EveryInstallation,
 }
 
-// ! Finished sessions are append-only: when the stored rows still match the tracker's last save, only sessions recorded since then are inserted; any mismatch falls back to a full rewrite.
+// ! Only new sessions are inserted when the stored rows
+// match the last save; any mismatch rewrites them all.
 pub(super) fn save_state(
     database: &Database,
     installation: &str,
@@ -77,7 +86,7 @@ pub(super) fn save_state(
     scope: SaveScope,
     stored_sessions: usize,
 ) -> Result<()> {
-    database.transaction("Save playtime history", |transaction| {
+    database.transaction("save_playtime", |transaction| {
         let appendable = scope == SaveScope::ThisInstallation
             && stored_sessions <= state.sessions.len()
             && {
@@ -166,7 +175,8 @@ pub(super) fn save_state(
             insert_session(transaction, installation, true, Some(slot), session)?;
         }
         Ok(())
-    })
+    })?;
+    Ok(())
 }
 
 pub(super) fn insert_session(
@@ -182,7 +192,7 @@ pub(super) fn insert_session(
             app_id, game_name, root_pid, process_create_time, launch_timestamp, detected_at,
             started_at, tracked_started_at, last_seen_at, ended_at, duration_seconds,
             tracking_mode, end_reason, exit_code, launch_command
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, '')",
         params![
             installation,
             active,
@@ -205,7 +215,6 @@ pub(super) fn insert_session(
             session.tracking_mode.as_str(),
             session.end_reason.map(EndReason::as_str).unwrap_or(""),
             session.exit_code.map(i64::from),
-            session.launch_command,
         ],
     )?;
     Ok(())
@@ -249,7 +258,6 @@ pub(super) fn read_sessions(
                     }
                 })?,
                 exit_code: row.get::<_, Option<i64>>(18)?.map(|code| code as i32),
-                launch_command: row.get(19)?,
             },
         ))
     })?;
@@ -257,7 +265,9 @@ pub(super) fn read_sessions(
 }
 
 pub(super) fn load_state(database: &Database, installation: &str) -> Result<Option<PlaytimeState>> {
-    database.read("Read playtime history", |connection| {
+    forget_launch_commands(database);
+
+    let state = database.read("read_playtime", |connection| {
         let meta = connection
             .query_row(
                 "SELECT tracking_started_at, history_started_at FROM playtime_meta WHERE installation = ?1",
@@ -348,5 +358,6 @@ pub(super) fn load_state(database: &Database, installation: &str) -> Result<Opti
             active_sessions,
             sessions,
         }))
-    })
+    })?;
+    Ok(state)
 }

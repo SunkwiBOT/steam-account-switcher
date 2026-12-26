@@ -1,184 +1,69 @@
-use std::sync::Mutex;
-use tauri::menu::{Menu, MenuBuilder, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use steam_core::model::is_selected_account;
+use steam_kit::desktop::tray::{self, Tray, TrayContent};
+use steam_kit::desktop::window;
+use steam_kit::events;
+use tauri::menu::{CheckMenuItem, MenuItemKind};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::state::AppState;
+use crate::catalog;
+use crate::state::{AppState, EXIT};
 
-pub const TRAY_ID: &str = "steam-account-switcher-tray";
 const ACCOUNT_PREFIX: &str = "account:";
+const REFRESH: &str = "refresh";
 
-// ! Tauri can only replace a tray menu on Windows and macOS; on Linux the existing menu must be edited in place, so its handle is kept.
-pub struct TrayMenu(pub Mutex<Option<Menu<tauri::Wry>>>);
+pub const TRAY: Tray = Tray {
+    id: "steam-account-switcher-tray",
+    exit: EXIT,
+    content,
+    on_menu_event,
+};
 
-// ! Reports whether the icon exists: the window must not hide without one.
-pub fn install(app: &AppHandle) -> tauri::Result<bool> {
-    let menu = build_menu(app)?;
-    app.manage(TrayMenu(Mutex::new(Some(menu.clone()))));
-
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Steam Account Switcher")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| handle_menu_event(app, event.id().as_ref()))
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                crate::show_main_window(tray.app_handle());
-            }
-        });
-
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
-
-    builder.build(app)?;
-    Ok(true)
-}
-
-fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let locale = app
-        .state::<AppState>()
-        .lock()
-        .settings
-        .data()
-        .language
-        .resolved();
-    MenuBuilder::new(app)
-        .item(&MenuItem::with_id(
-            app,
-            "open",
-            crate::catalog::text(locale, "tray_open"),
-            true,
-            None::<&str>,
-        )?)
-        .item(&MenuItem::with_id(
-            app,
-            "refresh",
-            crate::catalog::text(locale, "tray_refresh"),
-            true,
-            None::<&str>,
-        )?)
-        .separator()
-        .item(&MenuItem::with_id(
-            app,
-            "empty",
-            crate::catalog::text(locale, "tray_no_accounts"),
-            false,
-            None::<&str>,
-        )?)
-        .separator()
-        .item(&MenuItem::with_id(
-            app,
-            "quit",
-            crate::catalog::text(locale, "tray_quit"),
-            true,
-            None::<&str>,
-        )?)
-        .build()
-}
-
-// ! Queued on the main thread, never awaited: a caller already holding a lock (the playtime thread, a command holding `AppState`) would deadlock against a main-thread handler waiting on that same lock.
-pub fn refresh_menu(app: &AppHandle) {
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || update_menu(&handle));
-}
-
-fn update_menu(app: &AppHandle) {
-    let Some(holder) = app.try_state::<TrayMenu>() else {
-        return;
-    };
-    let Ok(guard) = holder.0.lock() else {
-        return;
-    };
-    let Some(menu) = guard.as_ref() else {
-        return;
-    };
-    let locale = app
-        .state::<AppState>()
-        .lock()
-        .settings
-        .data()
-        .language
-        .resolved();
-    let Ok(items) = menu.items() else {
-        return;
-    };
-
-    for (index, item) in items.iter().enumerate().rev() {
-        let id = item.id().as_ref().to_string();
-        if let tauri::menu::MenuItemKind::MenuItem(item) = item {
-            let key = match id.as_str() {
-                "open" => Some("tray_open"),
-                "refresh" => Some("tray_refresh"),
-                "quit" => Some("tray_quit"),
-                _ => None,
-            };
-            if let Some(key) = key {
-                let _ = item.set_text(crate::catalog::text(locale, key));
-            }
-        }
-        if id.starts_with(ACCOUNT_PREFIX) || id == "empty" {
-            let _ = menu.remove_at(index);
-        }
-    }
-
+fn content(app: &AppHandle) -> tauri::Result<TrayContent> {
+    let state = app.state::<AppState>();
+    let locale = state.locale();
     let (accounts, auto_login_user, masked) = {
-        let state = app.state::<AppState>();
         let inner = state.lock();
         (
             inner.accounts.clone(),
             inner.auto_login_user.clone(),
-            inner.masked,
+            inner.settings.data().masked(),
         )
     };
-
-    let mut position = 3; // ! after Open, Refresh and the first separator
-    if accounts.is_empty() {
-        if let Ok(item) = MenuItem::with_id(
-            app,
-            "empty",
-            crate::catalog::text(locale, "tray_no_accounts"),
-            false,
-            None::<&str>,
-        ) {
-            let _ = menu.insert(&item, position);
-        }
-        return;
-    }
+    let mut entries = Vec::with_capacity(accounts.len().max(1));
 
     for (index, account) in accounts.iter().enumerate() {
-        let label = account_label(account, index + 1, masked, locale);
-        let id = format!("{ACCOUNT_PREFIX}{}", account.steam_id);
-        let is_current = steam_core::model::is_selected_account(account, &auto_login_user);
-
-        let Ok(item) =
-            tauri::menu::CheckMenuItem::with_id(app, id, label, true, is_current, None::<&str>)
-        else {
-            continue;
-        };
-
-        if menu.insert(&item, position).is_ok() {
-            position += 1;
-        }
+        entries.push(MenuItemKind::Check(CheckMenuItem::with_id(
+            app,
+            format!("{ACCOUNT_PREFIX}{}", account.steam_id),
+            tray::menu_label(&account_label(account, index + 1, masked, locale)),
+            true,
+            is_selected_account(account, &auto_login_user),
+            None::<&str>,
+        )?));
     }
+    if entries.is_empty() {
+        entries.push(tray::note(app, catalog::text(locale, "tray_no_accounts"))?);
+    }
+
+    Ok(TrayContent {
+        open: catalog::text(locale, "tray_open"),
+        actions: vec![(REFRESH, catalog::text(locale, "tray_refresh"))],
+        entries,
+        quit: catalog::text(locale, "tray_quit"),
+    })
 }
 
 fn account_label(
-    account: &steam_core::SteamAccount,
+    account: &steam_core::model::SteamAccount,
     index: usize,
     masked: bool,
     locale: &str,
 ) -> String {
     if masked {
-        return if !account.persona_name.is_empty() && account.persona_name != account.account_name {
-            account.persona_name.clone()
+        return if account.persona_name.is_empty() {
+            catalog::account_label(locale, index)
         } else {
-            crate::catalog::account_label(locale, index)
+            account.persona_name.clone()
         };
     }
 
@@ -189,26 +74,22 @@ fn account_label(
     }
 }
 
-fn handle_menu_event(app: &AppHandle, id: &str) {
-    match id {
-        "open" => crate::show_main_window(app),
-        "refresh" => {
-            app.state::<AppState>().refresh_accounts();
-            refresh_menu(app);
-            let _ = app.emit("accounts-changed", ());
-        }
-        "quit" => crate::state::request_exit(app),
-        other if other.starts_with(ACCOUNT_PREFIX) => {
-            let steam_id = other[ACCOUNT_PREFIX.len()..].to_string();
-            if app.state::<AppState>().is_switching() {
-                crate::show_main_window(app);
-                return;
-            }
+fn on_menu_event(app: &AppHandle, id: &str) {
+    if id == REFRESH {
+        app.state::<AppState>().refresh_accounts();
+        tray::refresh_menu(app);
+        let _ = app.emit(events::ACCOUNTS_CHANGED, ());
+        return;
+    }
 
-            // ! The tray never switches on its own: the interface asks for the confirmation, so both paths behave the same.
-            crate::show_main_window(app);
+    if let Some(steam_id) = id.strip_prefix(ACCOUNT_PREFIX) {
+        // ! The click already toggled the check mark, whether or not a switch follows.
+        tray::refresh_menu(app);
+        window::show_main_window(app);
+
+        // ! The tray never switches on its own: the interface asks for the confirmation.
+        if !app.state::<AppState>().is_switching() {
             let _ = app.emit("switch-requested", steam_id);
         }
-        _ => {}
     }
 }

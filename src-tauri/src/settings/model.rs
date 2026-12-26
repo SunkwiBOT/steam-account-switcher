@@ -1,93 +1,42 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use steam_core::error_code::ErrorCode;
+use steam_kit::folders::Folders;
+use steam_kit::locale::Language;
+use steam_kit::preferences::{SearchScope, UpdateInterval, VaultLockInterval};
 
-use super::{default_true, same_path, SearchScope, UpdateInterval, VaultLockInterval};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Folder {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub color: Option<String>,
-    #[serde(default)]
-    pub icon: Option<String>,
-}
+use super::same_path;
+use crate::retained_accounts::SavedAccountProfile;
 
 pub const MAX_NOTE_BYTES: usize = 64 * 1024;
 
-// ! Unknown values are never stored.
-pub const FOLDER_ICONS: [&str; 20] = [
-    "folder",
-    "folder-open",
-    "star",
-    "heart",
-    "flame",
-    "zap",
-    "trophy",
-    "crown",
-    "target",
-    "crosshair",
-    "gamepad-2",
-    "swords",
-    "shield",
-    "rocket",
-    "ghost",
-    "gem",
-    "book",
-    "music",
-    "palette",
-    "globe",
-];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Settings {
-    #[serde(default)]
-    pub language: crate::locale::Language,
-    #[serde(default)]
+    pub language: Language,
     pub show_account_names: bool,
-    #[serde(default)]
     pub show_steam_ids: bool,
-    #[serde(default = "default_true")]
     pub show_installation_selector: bool,
-    #[serde(default = "default_true")]
     pub tracking_enabled: bool,
-    #[serde(default = "default_true")]
     pub close_to_tray: bool,
-    #[serde(default)]
     pub update_interval: UpdateInterval,
-    #[serde(default)]
     pub search_scope: SearchScope,
-    #[serde(default)]
     pub vault_lock_interval: VaultLockInterval,
-    #[serde(default)]
     pub last_update_check_at: Option<u64>,
-    #[serde(default)]
     pub hidden_installations: Vec<String>,
-    #[serde(default)]
     pub custom_installations: Vec<String>,
-    #[serde(default)]
-    pub folders: Vec<Folder>,
-    #[serde(default)]
-    pub account_folders: BTreeMap<String, String>,
-    #[serde(default)]
-    pub account_colors: BTreeMap<String, String>,
-    #[serde(default)]
+    pub folders: Folders,
     pub account_notes: BTreeMap<String, String>,
-    // ! Stored notes that could not be parsed and could not be exported to a recovery file yet, written back as they were found.
-    #[serde(skip)]
+    // ! Could be neither parsed nor exported to a
+    // recovery file yet: written back as they were found.
     pub unreadable_account_notes: Vec<String>,
-    #[serde(default)]
-    pub guard_account_profiles: BTreeMap<String, crate::retained_accounts::SavedAccountProfile>,
-    #[serde(default)]
+    pub guard_account_profiles: BTreeMap<String, SavedAccountProfile>,
     pub vault_offer_dismissed: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            language: crate::locale::Language::Auto,
+            language: Language::Auto,
             show_account_names: false,
             show_steam_ids: false,
             show_installation_selector: true,
@@ -99,9 +48,7 @@ impl Default for Settings {
             last_update_check_at: None,
             hidden_installations: Vec::new(),
             custom_installations: Vec::new(),
-            folders: Vec::new(),
-            account_folders: BTreeMap::new(),
-            account_colors: BTreeMap::new(),
+            folders: Folders::default(),
             account_notes: BTreeMap::new(),
             unreadable_account_notes: Vec::new(),
             guard_account_profiles: BTreeMap::new(),
@@ -111,6 +58,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn masked(&self) -> bool {
+        !self.show_account_names
+    }
+
     pub fn is_hidden(&self, root: &str) -> bool {
         self.hidden_installations
             .iter()
@@ -147,93 +98,6 @@ impl Settings {
         self.show(root);
     }
 
-    pub fn create_folder(&mut self, name: &str) -> String {
-        let base = slug(name);
-        let mut id = base.clone();
-        let mut counter = 2;
-        while self.folders.iter().any(|folder| folder.id == id) {
-            id = format!("{base}-{counter}");
-            counter += 1;
-        }
-        self.folders.push(Folder {
-            id: id.clone(),
-            name: name.trim().to_string(),
-            color: None,
-            icon: None,
-        });
-        id
-    }
-
-    pub fn set_folder_color(&mut self, id: &str, color: Option<&str>) -> bool {
-        let value = color
-            .filter(|value| is_safe_color(value))
-            .map(str::to_string);
-        match self.folders.iter_mut().find(|folder| folder.id == id) {
-            Some(folder) => {
-                folder.color = value;
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn set_folder_icon(&mut self, id: &str, icon: Option<&str>) -> bool {
-        let value = icon
-            .filter(|value| FOLDER_ICONS.contains(value))
-            .map(str::to_string);
-        match self.folders.iter_mut().find(|folder| folder.id == id) {
-            Some(folder) => {
-                folder.icon = value;
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn rename_folder(&mut self, id: &str, name: &str) -> bool {
-        match self.folders.iter_mut().find(|folder| folder.id == id) {
-            Some(folder) => {
-                folder.name = name.trim().to_string();
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn delete_folder(&mut self, id: &str) -> bool {
-        let before = self.folders.len();
-        self.folders.retain(|folder| folder.id != id);
-        self.account_folders.retain(|_, folder| folder != id);
-        self.folders.len() != before
-    }
-
-    pub fn set_account_folder(&mut self, steam_id: &str, folder: Option<&str>) {
-        let valid = folder
-            .map(|id| self.folders.iter().any(|entry| entry.id == id))
-            .unwrap_or(false);
-        match (valid, folder) {
-            (true, Some(id)) => {
-                self.account_folders
-                    .insert(steam_id.to_string(), id.to_string());
-            }
-            _ => {
-                self.account_folders.remove(steam_id);
-            }
-        }
-    }
-
-    pub fn set_account_color(&mut self, steam_id: &str, color: Option<&str>) {
-        match color.filter(|value| is_safe_color(value)) {
-            Some(color) => {
-                self.account_colors
-                    .insert(steam_id.to_string(), color.to_string());
-            }
-            None => {
-                self.account_colors.remove(steam_id);
-            }
-        }
-    }
-
     pub fn set_account_note(&mut self, steam_id: &str, note: &str) -> Result<(), ErrorCode> {
         if note.len() > MAX_NOTE_BYTES {
             return Err(ErrorCode::NoteTooLong);
@@ -253,17 +117,9 @@ impl Settings {
     pub fn account_note(&self, steam_id: &str) -> Option<&str> {
         self.account_notes.get(steam_id).map(String::as_str)
     }
-
-    pub fn account_folder(&self, steam_id: &str) -> Option<&str> {
-        self.account_folders.get(steam_id).map(String::as_str)
-    }
-
-    pub fn account_color(&self, steam_id: &str) -> Option<&str> {
-        self.account_colors.get(steam_id).map(String::as_str)
-    }
 }
 
-// ! Notes reach `innerHTML`, so anything but the sanitiser's own output is refused: its text is escaped, and its only tags are the ones below.
+// ! Notes reach `innerHTML`: anything but the sanitiser's own output is refused.
 fn is_note_markup(note: &str) -> bool {
     let mut rest = note;
     while let Some(start) = rest.find(['<', '>']) {
@@ -295,36 +151,4 @@ fn is_note_tag(tag: &str) -> bool {
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
-}
-
-pub(super) fn slug(name: &str) -> String {
-    let mut slug: String = name
-        .trim()
-        .to_lowercase()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while slug.contains("--") {
-        slug = slug.replace("--", "-");
-    }
-    let trimmed = slug.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "folder".to_string()
-    } else {
-        trimmed
-    }
-}
-
-// ! Only plain hex colours are stored, so a value can never inject CSS.
-pub(super) fn is_safe_color(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    matches!(bytes.len(), 4 | 7 | 9)
-        && bytes[0] == b'#'
-        && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }

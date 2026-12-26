@@ -1,114 +1,80 @@
+// ! Both paths come from a native dialog opened here: a script in the page
+// must choose neither the file that is read nor where the secrets are written.
+
 use steam_core::error_code::ErrorCode;
-use tauri::State;
+use steam_kit::authenticator::{backup_file_name, SteamGuardFlows, BACKUP_EXTENSION};
+use steam_kit::desktop::window;
+use steam_kit::logging::auth_error;
+use steam_kit::secret::{revealed, Secret};
+use tauri::{AppHandle, Wry};
+use tauri_plugin_dialog::FileDialogBuilder;
 
 use super::vault::vault_snapshot;
+use crate::catalog;
 use crate::commands::dto::BackupImportDto;
-use crate::state::AppState;
+use crate::steam_guard::{on_worker, SteamGuard};
 
-// ! Shared with the interface's file-picker filter: the two must name the same extension.
-pub(crate) const BACKUP_EXTENSION: &str = "steamguard";
+fn backup_dialog(guard: &SteamGuard<'_>, title: &'static str) -> FileDialogBuilder<Wry> {
+    let locale = guard.state.locale();
 
-// ! The destination comes from a native save dialog opened here, never from the page, so a script in the webview can never choose where the secrets are written. `None` means cancelled.
+    window::file_dialog(guard.app, catalog::text(locale, title)).add_filter(
+        catalog::text(locale, "backup_file_filter"),
+        &[BACKUP_EXTENSION],
+    )
+}
+
 #[tauri::command]
 pub async fn steam_guard_export_backup(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
+    app: AppHandle,
     steam_id: Option<String>,
-    password: Option<String>,
-) -> Result<Option<usize>, String> {
-    use tauri::Manager;
-    use tauri_plugin_dialog::DialogExt;
+    password: Option<Secret>,
+) -> Result<Option<usize>, ErrorCode> {
+    const ACTION: &str = "steam_guard_export_backup";
 
-    crate::logging::run_async("steam_guard_export_backup", async {
-        let password = password.map(zeroize::Zeroizing::new);
-        let locale = state.lock().settings.data().language.resolved();
-        let authenticator = state.authenticator();
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut dialog = app
-                .dialog()
-                .file()
-                .set_title(crate::catalog::text(locale, "backup_export_title"))
-                .set_file_name(format!("authenticators.{BACKUP_EXTENSION}"))
-                .add_filter(
-                    crate::catalog::text(locale, "backup_file_filter"),
-                    &[BACKUP_EXTENSION],
-                );
-            if let Some(window) = app.get_webview_window("main") {
-                dialog = dialog.set_parent(&window);
-            }
-            let Some(chosen) = dialog.blocking_save_file() else {
-                return Ok(None);
-            };
-            let path = chosen
-                .into_path()
-                .map_err(|_| ErrorCode::BackupTargetUnsafe.to_string())?;
-            authenticator
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .export_backup(
-                    &path,
-                    steam_id.as_deref(),
-                    password.as_deref().map(|value| value.as_str()),
-                )
-                .map(Some)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|_| ErrorCode::WorkerFailed.to_string())?
+    on_worker(app, ACTION, move |guard| {
+        let chosen = backup_dialog(guard, "backup_export_title")
+            .set_file_name(backup_file_name())
+            .blocking_save_file();
+        let Some(chosen) = chosen else {
+            return Ok(None);
+        };
+        let path = chosen
+            .into_path()
+            .map_err(|_| ErrorCode::BackupTargetUnsafe)?;
+
+        let count = guard
+            .authenticator()
+            .export_backup(&path, steam_id.as_deref(), revealed(&password))
+            .map_err(|error| auth_error(ACTION, &error))?;
+        Ok(Some(count))
     })
     .await
 }
 
 #[tauri::command]
 pub async fn steam_guard_import_backup(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    password: Option<String>,
-) -> Result<Option<BackupImportDto>, String> {
-    use tauri::Manager;
-    use tauri_plugin_dialog::DialogExt;
+    app: AppHandle,
+    password: Option<Secret>,
+) -> Result<Option<BackupImportDto>, ErrorCode> {
+    const ACTION: &str = "steam_guard_import_backup";
 
-    crate::logging::run_async("steam_guard_import_backup", async {
-        let locale = state.lock().settings.data().language.resolved();
-        let authenticator = state.authenticator();
-        let chosen = tauri::async_runtime::spawn_blocking(move || {
-            let mut dialog = app
-                .dialog()
-                .file()
-                .set_title(crate::catalog::text(locale, "backup_import_title"))
-                .add_filter(
-                    crate::catalog::text(locale, "backup_file_filter"),
-                    &[BACKUP_EXTENSION],
-                );
-            if let Some(window) = app.get_webview_window("main") {
-                dialog = dialog.set_parent(&window);
-            }
-            dialog.blocking_pick_file()
-        })
-        .await
-        .map_err(|_| ErrorCode::WorkerFailed.to_string())?;
-
-        let Some(chosen) = chosen else {
+    on_worker(app, ACTION, move |guard| {
+        let Some(chosen) = backup_dialog(guard, "backup_import_title").blocking_pick_file() else {
             return Ok(None);
         };
         let path = chosen
             .into_path()
-            .map_err(|_| ErrorCode::BackupTargetUnsafe.to_string())?;
+            .map_err(|_| ErrorCode::BackupTargetUnsafe)?;
 
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            let password = password.map(zeroize::Zeroizing::new);
-            authenticator
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .import_backup(&path, password.as_deref().map(|value| value.as_str()))
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|_| ErrorCode::WorkerFailed.to_string())??;
+        let result = guard
+            .authenticator()
+            .import_backup(&path, revealed(&password))
+            .map_err(|error| auth_error(ACTION, &error))?;
+
         Ok(Some(BackupImportDto {
             imported: result.imported,
             skipped: result.skipped,
-            snapshot: vault_snapshot(&state),
+            snapshot: vault_snapshot(guard.state),
         }))
     })
     .await

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[ts(repr(enum = name))]
 pub enum InstallKind {
-    // ! Linux distribution package or upstream tarball (`~/.steam`, `~/.local/share/Steam`).
     Native,
     Flatpak,
     Snap,
@@ -22,6 +22,25 @@ pub struct SteamInstallation {
     pub prefix: Option<PathBuf>,
 }
 
+impl SteamInstallation {
+    pub fn game_log_path(&self) -> PathBuf {
+        self.root.join("logs/gameprocess_log.txt")
+    }
+
+    // ! On Windows they are in the user's own data folder, not in Steam's.
+    pub fn local_vdf_path(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|folder| PathBuf::from(folder).join("Steam").join("local.vdf"))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(self.root.join("local.vdf"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteamAccount {
     pub steam_id: String,
@@ -29,10 +48,6 @@ pub struct SteamAccount {
     pub persona_name: String,
     pub avatar_path: Option<PathBuf>,
     pub most_recent: bool,
-    pub remember_password: bool,
-    pub allow_auto_login: bool,
-    pub wants_offline_mode: bool,
-    pub skip_offline_mode_warning: bool,
     pub timestamp: Option<i64>,
 }
 
@@ -56,7 +71,6 @@ impl SteamAccount {
     }
 }
 
-// ! Fixed placeholders shown instead of a sign-in name when the privacy toggle hides it and no persona name exists to show in its place.
 pub const MASKED_LABEL: &str = "******";
 pub const MASKED_INITIAL: &str = "*";
 
@@ -68,14 +82,13 @@ pub fn masked_identity(account: &SteamAccount, masked: bool) -> (String, String)
     }
 }
 
-// ! `AutoLoginUser` alone can lag behind a half-finished switch; a selected account also needs `loginusers.vdf`'s `MostRecent` flag.
+// ! `AutoLoginUser` alone can lag behind a half-finished switch.
 pub fn is_selected_account(account: &SteamAccount, auto_login_user: &str) -> bool {
     account.most_recent
         && !account.account_name.is_empty()
         && account.account_name.eq_ignore_ascii_case(auto_login_user)
 }
 
-// ! Steam keeps `Timestamp` as a unix epoch written in the client's local time.
 pub fn parse_timestamp(value: &str) -> Option<i64> {
     value.trim().parse::<i64>().ok().filter(|value| *value > 0)
 }
@@ -90,7 +103,21 @@ pub fn parse_vdf_bool(value: &str) -> bool {
 
 pub fn resolve(path: &Path) -> PathBuf {
     let expanded = expand_home(path);
-    expanded.canonicalize().unwrap_or(expanded)
+    without_verbatim_prefix(expanded.canonicalize().unwrap_or(expanded))
+}
+
+// ! `canonicalize` answers `\\?\C:\…` on Windows, a form no other program shows or writes.
+pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let plain = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .and_then(|rest| match rest.strip_prefix(r"UNC\") {
+            Some(share) => Some(PathBuf::from(format!(r"\\{share}"))),
+            None if rest.as_bytes().get(1) == Some(&b':') => Some(PathBuf::from(rest)),
+            None => None,
+        });
+
+    plain.unwrap_or(path)
 }
 
 pub fn same_path(left: &str, right: &str) -> bool {

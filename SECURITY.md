@@ -16,8 +16,9 @@ the report, and it stays private until its advisory is published.
 
 ## What to include
 
-- The version (**Settings › Updates**, or the first line of the logs from
-  **Settings › Logs**) and the operating system (Windows or Linux, and distribution).
+- The version (**Settings › Updates**, or the last `start:` line of the logs in
+  **Settings › Logs**) and the operating system (Windows, Linux and its distribution, or
+  macOS).
 - The part concerned, for example account switching, Steam Guard, the vault, the
   backup/import flow or the updater.
 - The steps to reproduce it, or a proof of concept, and what an attacker gains.
@@ -33,7 +34,8 @@ is published, with credit to you if you wish.
 
 ## Scope
 
-This repository's code: the desktop app (account switching, Steam Guard, the vault and
-backups, the tray, settings) and the release and update process. Problems in Steam
-itself, in the `steamguard` crate it depends on, or in GitHub's infrastructure belong to
-those projects.
+This repository's code (account switching, playtime, notes, the tray, settings), the
+release and update process, and [steam-kit](https://github.com/SunkwiBOT/steam-kit), which
+holds the Steam Guard code, the vault and the backups: report its problems here too.
+Problems in Steam itself, in the `steamguard` crate, or in GitHub's infrastructure belong
+to those projects.

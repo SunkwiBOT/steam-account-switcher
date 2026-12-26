@@ -1,55 +1,77 @@
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{MutexGuard, PoisonError};
+use std::time::Duration;
 
-use steam_core::authenticator::Authenticator;
+use steam_kit::authenticator::{Authenticator, ClockMark, VaultStatus};
+use steam_kit::logging;
 
-use super::AppState;
+use super::{AppState, Inner};
+
+impl Inner {
+    pub fn vault_lock_in_seconds(&self) -> Option<u64> {
+        let interval = self.settings.data().vault_lock_interval.seconds()?;
+
+        Some(interval.saturating_sub(self.unlocked_at?.elapsed().as_secs()))
+    }
+
+    pub fn vault_lock_overdue(&self) -> Option<Duration> {
+        let interval = self.settings.data().vault_lock_interval.seconds()?;
+
+        self.unlocked_at?
+            .elapsed()
+            .checked_sub(Duration::from_secs(interval))
+    }
+}
 
 impl AppState {
-    pub fn authenticator(&self) -> Arc<Mutex<Authenticator>> {
-        Arc::clone(&self.authenticator)
+    pub fn authenticator(&self) -> MutexGuard<'_, Authenticator> {
+        self.authenticator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn note_vault_unlocked(&self) {
-        self.lock().unlocked_at = Some(Instant::now());
+    pub fn note_vault_status(&self, status: &VaultStatus) {
+        let mut inner = self.lock();
+        // ! A vault that was open already keeps its time: a new password does not hold off the lock.
+        inner.unlocked_at = (status.encrypted && !status.locked)
+            .then(|| inner.unlocked_at.unwrap_or_else(ClockMark::now));
+        inner.lock_refusal = None;
     }
 
-    pub fn note_vault_locked(&self) {
-        self.lock().unlocked_at = None;
-    }
-
-    // ! Returns true only when the vault changed from unlocked to locked.
-    pub fn lock_vault_if_due(&self) -> bool {
-        let elapsed = {
-            let inner = self.lock();
-            let Some(unlocked_at) = inner.unlocked_at else {
-                return false;
-            };
-            let elapsed = unlocked_at.elapsed().as_secs();
-            if !inner
-                .settings
-                .data()
-                .vault_lock_interval
-                .locks_after(elapsed)
-            {
-                return false;
-            }
-            elapsed
-        };
-        let authenticator = self.authenticator();
-        let locked = {
-            let mut guard = authenticator
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            guard.lock().is_ok()
-        };
-        if !locked {
+    pub(super) fn read_vault_again(&self) -> bool {
+        let mut authenticator = self.authenticator();
+        let before = authenticator.status().error;
+        if before.is_none() {
             return false;
         }
-        crate::logging::write(&format!(
-            "action=lock_vault status=locked reason=idle duration={elapsed}s"
-        ));
-        self.lock().unlocked_at = None;
-        true
+        authenticator.read_again_if_unread();
+        authenticator.status().error != before
+    }
+
+    pub fn lock_vault_if_due(&self) -> bool {
+        let Some(overdue) = self.lock().vault_lock_overdue() else {
+            return false;
+        };
+        let locked = {
+            let mut authenticator = self.authenticator();
+            authenticator
+                .lock_automatically(overdue)
+                .map(|()| authenticator.status())
+        };
+
+        match locked {
+            Ok(status) => {
+                self.note_vault_status(&status);
+                logging::write("action=lock_vault status=locked reason=interval_elapsed");
+                true
+            }
+            Err(error) => {
+                let refusal = Some(error.code());
+                let known = std::mem::replace(&mut self.lock().lock_refusal, refusal);
+                if known != refusal {
+                    logging::auth_error("lock_vault", &error);
+                }
+                false
+            }
+        }
     }
 }

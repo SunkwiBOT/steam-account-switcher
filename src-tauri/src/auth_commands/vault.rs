@@ -1,79 +1,83 @@
-use steam_core::authenticator::{AuthError, Authenticator};
 use steam_core::error_code::ErrorCode;
-use tauri::State;
+use steam_kit::authenticator::{AuthError, Authenticator, SteamGuardFlows, VaultStatus};
+use steam_kit::logging::{self, auth_error};
+use steam_kit::secret::{revealed, Secret};
+use tauri::AppHandle;
 
 use crate::commands::{build_snapshot, SnapshotDto};
 use crate::state::AppState;
+use crate::steam_guard::on_worker;
 
 pub(super) fn vault_snapshot(state: &AppState) -> SnapshotDto {
     let snapshot = build_snapshot(state);
-    let vault = &snapshot.vault;
-    crate::logging::write(&format!(
-        "vault: encrypted={} locked={} indexed={} accounts={}",
-        vault.status.encrypted, vault.status.locked, vault.status.indexed, vault.status.count
-    ));
+    logging::write(&format!("vault: {}", snapshot.vault.status));
     snapshot
 }
 
 async fn update_vault(
-    state: &AppState,
-    action: impl FnOnce(&mut Authenticator) -> Result<(), AuthError> + Send + 'static,
-) -> Result<SnapshotDto, String> {
-    let authenticator = state.authenticator();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = authenticator
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        action(&mut guard).map_err(|error| error.to_string())
+    app: AppHandle,
+    action: &'static str,
+    change: impl FnOnce(&mut Authenticator) -> Result<VaultStatus, AuthError> + Send + 'static,
+) -> Result<SnapshotDto, ErrorCode> {
+    on_worker(app, action, move |guard| {
+        let changed = {
+            let mut vault = guard.authenticator();
+            change(&mut vault).map_err(|error| (auth_error(action, &error), vault.is_damaged()))
+        };
+        let status = changed.map_err(|(code, damaged)| {
+            // ! Often found by this very attempt: the page still shows a vault that only waits for its password.
+            if damaged {
+                guard.accounts_changed();
+            }
+            code
+        })?;
+
+        // ! Before the snapshot, which carries the time left until the automatic lock.
+        guard.state.note_vault_status(&status);
+        Ok(vault_snapshot(guard.state))
     })
     .await
-    .map_err(|_| ErrorCode::WorkerFailed.to_string())??;
-    // ! vault_snapshot locks the authenticator again: keep it outside the blocking closure.
-    let snapshot = vault_snapshot(state);
-    if snapshot.vault.status.encrypted && !snapshot.vault.status.locked {
-        state.note_vault_unlocked();
-    } else {
-        state.note_vault_locked();
-    }
-    Ok(snapshot)
 }
 
 #[tauri::command]
 pub async fn authenticator_unlock(
-    state: State<'_, AppState>,
-    passphrase: String,
-) -> Result<SnapshotDto, String> {
-    crate::logging::run_async("authenticator_unlock", async {
-        update_vault(&state, move |guard| {
-            let passphrase = zeroize::Zeroizing::new(passphrase);
-            guard.unlock(&passphrase).map(|_| ())
-        })
-        .await
+    app: AppHandle,
+    passphrase: Secret,
+) -> Result<SnapshotDto, ErrorCode> {
+    update_vault(app, "authenticator_unlock", move |vault| {
+        vault.unlock(&passphrase)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn authenticator_lock(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
-    crate::logging::run_async("authenticator_lock", async {
-        update_vault(&state, |guard| guard.lock()).await
+pub async fn authenticator_lock(app: AppHandle) -> Result<SnapshotDto, ErrorCode> {
+    update_vault(app, "authenticator_lock", |vault| {
+        vault.lock()?;
+        Ok(vault.status())
     })
     .await
 }
 
 #[tauri::command]
 pub async fn authenticator_set_passphrase(
-    state: State<'_, AppState>,
-    passphrase: Option<String>,
-    current_password: Option<String>,
-) -> Result<SnapshotDto, String> {
-    crate::logging::run_async("authenticator_set_passphrase", async {
-        update_vault(&state, move |guard| {
-            guard
-                .set_passphrase(passphrase, current_password)
-                .map(|_| ())
-        })
-        .await
+    app: AppHandle,
+    passphrase: Option<Secret>,
+    current_password: Option<Secret>,
+) -> Result<SnapshotDto, ErrorCode> {
+    update_vault(app, "authenticator_set_passphrase", move |vault| {
+        vault.set_passphrase(revealed(&passphrase), revealed(&current_password))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn authenticator_start_over(
+    app: AppHandle,
+    passphrase: Secret,
+) -> Result<SnapshotDto, ErrorCode> {
+    update_vault(app, "authenticator_start_over", move |vault| {
+        vault.start_over(&passphrase)
     })
     .await
 }
