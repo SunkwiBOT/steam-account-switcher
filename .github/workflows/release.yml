@@ -34,7 +34,7 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.check.outputs.version }}
-      ref: ${{ steps.check.outputs.ref }}
+      commit: ${{ steps.tag.outputs.commit || github.sha }}
       tagged: ${{ steps.tag.outputs.tagged }}
     steps:
       - name: Check the notes
@@ -51,6 +51,7 @@ jobs:
         with:
           # ! Tags tell whether the requested version is already published.
           fetch-depth: 0
+          persist-credentials: false
 
       # ! A branch that lacks commits of the default one would ship without them.
       - name: Check the branch
@@ -71,11 +72,9 @@ jobs:
           if [ "$DRY_RUN" = "true" ]; then
             python3 .github/bump-version.py --check-kit
             echo "version=$(python3 .github/bump-version.py --current)" >> "$GITHUB_OUTPUT"
-            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           else
             python3 .github/bump-version.py --check-next "$RELEASE_VERSION"
             echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
-            echo "ref=v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Write it into the project
@@ -88,6 +87,7 @@ jobs:
         id: tag
         if: ${{ !inputs.dry_run }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           version="v$RELEASE_VERSION"
@@ -103,10 +103,13 @@ jobs:
           git tag -a "$version" -m "$version - Steam Account Switcher"
           # ! Only the tag: `main` takes the version once the release
           # is public, so a failed build leaves nothing behind.
+          gh auth setup-git
           git push origin "refs/tags/$version"
           echo "tagged=true" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  # ! No job restores a cache: nothing another run wrote may reach the files that get signed.
+  # ! No job restores or saves a cache: nothing another run wrote may reach the files that get
+  # signed, and nothing a release runs may reach another run.
   # Clippy runs on every system, as a warning only one of them gives must block
   # too. macOS does so in its `build` job: GitHub often has no second Mac free.
   checks:
@@ -124,8 +127,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version.outputs.ref }}
           persist-credentials: false
+
+      - name: Check out the release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: bash .github/checkout-release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT"
 
       - name: Install WebKitGTK and packaging tools
         if: runner.os == 'Linux'
@@ -142,6 +151,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - name: Install the interface dependencies
         run: npm ci --ignore-scripts
@@ -204,8 +214,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version.outputs.ref }}
           persist-credentials: false
+
+      - name: Check out the release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: bash .github/checkout-release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT"
 
       - name: Install WebKitGTK and packaging tools
         if: runner.os == 'Linux'
@@ -225,6 +241,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - name: Install the interface dependencies
         run: npm ci --ignore-scripts
@@ -286,12 +303,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version.outputs.ref }}
           persist-credentials: false
+
+      - name: Check out the release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: bash .github/checkout-release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       # ! This job holds the signing key: it runs the CLI the lockfile pins, never the latest one.
       - name: Install the interface dependencies
@@ -410,15 +434,18 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Bring the default branch to the release
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
           version="v$RELEASE_VERSION"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
 
           for _ in 1 2 3; do
             if git fetch origin "$DEFAULT_BRANCH" \
